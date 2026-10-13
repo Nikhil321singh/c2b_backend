@@ -348,7 +348,7 @@ export const buildLeadObject = (
     ...(ram && { ram }),
     gradeId: gradeData._id,
     actualPrice: price,
-    conversionFee: process.env.CONVERSION_FEE || 10,
+    conversionFee: Number(process.env.CONVERSION_FEE) || 12,
     uniqueCode: process.env.UNIQUE_CODE,
   }
 }
