@@ -2,6 +2,9 @@ import categoryModel from "../models/categoryModel.js";
 import s3Controller from "./s3.controller.js";
 import { safeLog } from '../utils/piiMasking.js';
 
+const CATEGORY_ICON_REQUIRED = 'Category icon is required';
+const CATEGORY_ALREADY_EXISTS = 'Category already exists';
+
 const getCategory = async (req, res) => {
   try {
     const data = await categoryModel.find().sort({ viewOn: 1 });
@@ -34,12 +37,12 @@ const addCategory = async (req, res) => {
     const iconFile = req.files?.categoryIcon?.[0];
 
     if (!iconFile) {
-      return res.status(400).json({ success: false, message: 'Category icon is required', errors: { categoryIcon: 'Category icon is required' } });
+      return res.status(400).json({ success: false, message: CATEGORY_ICON_REQUIRED, errors: { categoryIcon: CATEGORY_ICON_REQUIRED } });
     }
 
     const existing = await categoryModel.findOne({ categoryName: { $regex: `^${categoryName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' } });
     if (existing) {
-      return res.status(409).json({ success: false, message: 'Category already exists', errors: { categoryName: 'Category already exists' } });
+      return res.status(409).json({ success: false, message: CATEGORY_ALREADY_EXISTS, errors: { categoryName: CATEGORY_ALREADY_EXISTS } });
     }
 
     const icon = await s3Controller.uploadFileBuffer(iconFile);
@@ -73,11 +76,13 @@ const updateCategory = async (req, res) => {
       categoryName: { $regex: `^${escapedName}$`, $options: 'i' },
     });
     if (duplicate) {
-      return res.status(409).json({ success: false, message: 'Category already exists', errors: { categoryName: 'Category already exists' } });
+      return res.status(409).json({ success: false, message: CATEGORY_ALREADY_EXISTS, errors: { categoryName: CATEGORY_ALREADY_EXISTS } });
     }
 
     const update = { categoryName };
-    if (iconFile) update.icon = await s3Controller.uploadFileBuffer(iconFile);
+    if (iconFile) {
+      update.icon = await s3Controller.uploadFileBuffer(iconFile);
+    }
 
     const updated = await categoryModel.findOneAndUpdate({ categoryCode }, { $set: update }, { new: true });
     return res.status(200).json({ success: true, message: 'Category updated successfully', data: updated });

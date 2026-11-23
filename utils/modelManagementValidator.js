@@ -1,5 +1,7 @@
 import Joi from 'joi'
 
+const ANY_INVALID = 'any.invalid'
+
 export const CATEGORY_NAME_PATTERN = /^[A-Za-z0-9 ]+$/
 export const BRAND_NAME_PATTERN = /^[A-Za-z0-9 &.\-]+$/
 export const MODEL_NAME_PATTERN = /^[A-Za-z0-9 &.()+\-/]+$/
@@ -9,19 +11,29 @@ export const RAM_PATTERN = /^(\d+(?:\.\d+)?)\s*GB$/i
 const objectId = Joi.string().regex(/^[0-9a-fA-F]{24}$/).message('{{#label}} must be a valid id')
 
 const normalizeStorage = (value, helpers) => {
-  if (typeof value !== 'string') return helpers.error('any.invalid')
+  if (typeof value !== 'string') {
+    return helpers.error(ANY_INVALID)
+  }
   const trimmed = value.trim()
   const matched = trimmed.match(STORAGE_PATTERN)
-  if (!matched) return helpers.error('any.invalid', { message: 'Storage must be a number followed by GB or TB' })
+  if (!matched) {
+    return helpers.error(ANY_INVALID, { message: 'Storage must be a number followed by GB or TB' })
+  }
   return `${matched[1]} ${matched[2].toUpperCase()}`
 }
 
 const normalizeRam = (value, helpers) => {
-  if (value === undefined || value === null || value === '') return undefined
-  if (typeof value !== 'string') return helpers.error('any.invalid')
+  if (value === undefined || value === null || value === '') {
+    return undefined
+  }
+  if (typeof value !== 'string') {
+    return helpers.error(ANY_INVALID)
+  }
   const trimmed = value.trim()
   const matched = trimmed.match(RAM_PATTERN)
-  if (!matched) return helpers.error('any.invalid', { message: 'RAM must be a number followed by GB' })
+  if (!matched) {
+    return helpers.error(ANY_INVALID, { message: 'RAM must be a number followed by GB' })
+  }
   return `${matched[1]} GB`
 }
 
@@ -32,7 +44,7 @@ const withMessages = (schema) =>
     'string.min': '{{#label}} must be at least {{#limit}} characters',
     'string.max': '{{#label}} must not exceed {{#limit}} characters',
     'string.pattern.base': '{{#label}} contains invalid characters',
-    'any.invalid': '{{#message}}',
+    [ANY_INVALID]: '{{#message}}',
     'array.min': 'At least {{#limit}} variant is required',
     'array.max': 'At most {{#limit}} variants are allowed',
   })
@@ -62,7 +74,9 @@ const variantsSchema = (requireRam) =>
         const seen = new Set()
         for (const variant of variants) {
           const key = `${variant.storage}|${variant.RAM || ''}`
-          if (seen.has(key)) return helpers.error('any.invalid', { message: 'Duplicate storage and RAM combination' })
+          if (seen.has(key)) {
+            return helpers.error(ANY_INVALID, { message: 'Duplicate storage and RAM combination' })
+          }
           seen.add(key)
         }
         return variants
@@ -129,7 +143,9 @@ const validationError = (res, error) => {
   for (const detail of error.details || []) {
     const field = detail.path[0] || 'form'
     const message = (detail.context && detail.context.message) || detail.message
-    if (!errors[field]) errors[field] = message
+    if (!errors[field]) {
+      errors[field] = message
+    }
     messages.push(message)
   }
   return res.status(400).json({ success: false, message: messages[0] || 'Validation failed', errors })
@@ -137,21 +153,27 @@ const validationError = (res, error) => {
 
 export const validateBody = (schema) => (req, res, next) => {
   const { error, value } = schema.validate(req.body, { abortEarly: false, stripUnknown: false })
-  if (error) return validationError(res, error)
+  if (error) {
+    return validationError(res, error)
+  }
   req.body = value
   return next()
 }
 
 export const validateParams = (schema) => (req, res, next) => {
   const { error, value } = schema.validate(req.params, { abortEarly: false, stripUnknown: false })
-  if (error) return validationError(res, error)
+  if (error) {
+    return validationError(res, error)
+  }
   req.params = value
   return next()
 }
 
 export const validateQuery = (schema) => (req, res, next) => {
   const { error, value } = schema.validate(req.query, { abortEarly: false, stripUnknown: true })
-  if (error) return validationError(res, error)
+  if (error) {
+    return validationError(res, error)
+  }
   req.query = value
   return next()
 }
