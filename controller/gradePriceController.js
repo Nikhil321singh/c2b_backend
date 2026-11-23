@@ -5,7 +5,8 @@ import brandModel from '../models/brandsModel.js'
 import {
   escapeRegExp,
   buildGrades,
-  fetchModelIdMap,
+  fetchAllModelIdMap,
+  ensureModelIds,
   MODEL_DETAILS,
   A_WARRANTY,
   DB_TIMEOUT,
@@ -156,6 +157,7 @@ const createPriceBulkOp = (rowData, modelId) => ({
 /* -------------------- CSV Upload (FIXED & SAFE) -------------------- */
 const processModelBulkOps = async (batch, brandMap, category, rejected) => {
   const modelBulkOps = []
+  const modelNamesByOpIndex = {}
 
   for (const row of batch) {
     const rowData = extractRowData(row)
@@ -167,17 +169,24 @@ const processModelBulkOps = async (batch, brandMap, category, rejected) => {
 
     const brandId = brandMap.get(rowData.brandName)
     const ops = createModelBulkOps(rowData, brandId, category)
-    modelBulkOps.push(...ops)
+    for (const op of ops) {
+      modelNamesByOpIndex[modelBulkOps.length] = rowData.modelName.toLowerCase()
+      modelBulkOps.push(op)
+    }
   }
 
   if (modelBulkOps.length === 0) {
-    return { upsertedCount: 0, modifiedCount: 0 }
+    return {
+      result: { upsertedCount: 0, modifiedCount: 0, upsertedIds: {} },
+      modelNamesByOpIndex,
+    }
   }
 
-  return modelsModel.bulkWrite(modelBulkOps, {
+  const result = await modelsModel.bulkWrite(modelBulkOps, {
     ordered: false,
     maxTimeMS: DB_TIMEOUT,
   })
+  return { result, modelNamesByOpIndex }
 }
 
 const processPriceBulkOps = async (batch, modelIdMap) => {
@@ -220,6 +229,7 @@ const addEditModelsAndPrice = async (req, res) => {
       .maxTimeMS(DB_TIMEOUT)
 
     const brandMap = new Map(brands.map((b) => [b.name.toLowerCase(), b._id]))
+    const modelIdMap = cs.length ? await fetchAllModelIdMap(category) : new Map()
 
     for (let i = 0; i < cs.length; i += BATCH_SIZE) {
       const batch = cs.slice(i, i + BATCH_SIZE)
@@ -230,10 +240,18 @@ const addEditModelsAndPrice = async (req, res) => {
         category,
         rejected,
       )
-      inserted += modelResult.upsertedCount || 0
-      updated += modelResult.modifiedCount || 0
+      inserted += modelResult.result.upsertedCount || 0
+      updated += modelResult.result.modifiedCount || 0
 
-      const modelIdMap = await fetchModelIdMap(batch, category, MODEL_DETAILS)
+      const upsertedIds = modelResult.result.upsertedIds || {}
+      for (const [opIndex, modelId] of Object.entries(upsertedIds)) {
+        const modelName = modelResult.modelNamesByOpIndex[opIndex]
+        if (modelName) {
+          modelIdMap.set(modelName, modelId)
+        }
+      }
+
+      await ensureModelIds(batch, category, MODEL_DETAILS, modelIdMap)
       await processPriceBulkOps(batch, modelIdMap)
     }
 
