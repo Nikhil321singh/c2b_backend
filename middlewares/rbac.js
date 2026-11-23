@@ -42,6 +42,7 @@ const PERMISSIONS = {
   GRADE_GET_MODEL_WISE_PRICE: 'grade:getModelWisePrice',
   GRADE_MODEL_PRICE_LIST: 'grade:modelPriceList',
   LEAD_SET_UPLOAD_IMAGE: 'leadSet:uploadImage',
+  PENDING_DEVICE_UPDATE_STATUS: 'pendingDevice:updateStatus',
   PROFILE_DELETE_IMAGE: 'profile:Deleteimage',
   PROFILE_EDIT_USER: 'profile:Edituser',
   PROFILE_UPLOAD_IMAGE: 'profile:Uploadimage',
@@ -111,7 +112,7 @@ const ROLE_PERMISSIONS = {
     'pendingDevice:allDevices',
     'pendingDevice:pickupRequest',
     'pendingDevice:searchDevice',
-    'pendingDevice:updateStatus',
+    PERMISSIONS.PENDING_DEVICE_UPDATE_STATUS,
     'pendingDevice:updateRequest',
     'pickupDevice:allLots',
     'pickupDevice:devicesList',
@@ -189,7 +190,7 @@ const ROLE_PERMISSIONS = {
     'pendingDevice:allDevices',
     'pendingDevice:pickupRequest',
     'pendingDevice:searchDevice',
-    'pendingDevice:updateStatus',
+    PERMISSIONS.PENDING_DEVICE_UPDATE_STATUS,
     'pendingDevice:updateRequest',
     'pickupDevice:allLots',
     'pickupDevice:devicesList',
@@ -252,7 +253,7 @@ const ROLE_PERMISSIONS = {
     // Offer
     'offer:getOfferList',
     // Pending Devices
-    'pendingDevice:updateStatus',
+    PERMISSIONS.PENDING_DEVICE_UPDATE_STATUS,
     // Profile
     PERMISSIONS.PROFILE_DELETE_IMAGE,
     PERMISSIONS.PROFILE_EDIT_USER,
