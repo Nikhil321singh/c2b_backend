@@ -1,73 +1,330 @@
 import mongoose from 'mongoose'
 import { safeLog } from '../utils/piiMasking.js'
 import brands from '../models/brandsModel.js'
+import categoryModel from '../models/categoryModel.js'
 import modelsModel from '../models/modelsModel.js'
+import gradePriceModel from '../models/gradePriceModel.js'
+import leadsModel from '../models/leadsModel.js'
 import s3Controller from './s3.controller.js'
+import { escapeRegex } from '../utils/modelManagementValidator.js'
 const categoryInfo = '$categoryInfo'
+
+const PHOTO_FIELDS = ['front', 'back', 'upFront', 'downFront']
+
+const uploadPhotos = async (files = {}) => {
+  const photos = {}
+  await Promise.all(
+    PHOTO_FIELDS.map(async (field) => {
+      const file = files[field]?.[0]
+      if (file) photos[field] = await s3Controller.uploadFileBuffer(file)
+    }),
+  )
+  return photos
+}
+
+const nextViewOn = async () => {
+  const last = await brands.findOne().sort({ viewOn: -1 }).select('viewOn')
+  return last ? last.viewOn + 1 : 1
+}
+
+const isDuplicate = (value, query) => {
+  const escaped = escapeRegex(value)
+  return query.findOne({ name: { $regex: `^${escaped}$`, $options: 'i' } })
+}
 
 const create = async (req, res) => {
   try {
-    const brandName = req.body.brandName
-    const { brandImage } = req.files
-    const logo = brandImage ? await s3Controller.uploadFile(brandImage[0]) : ''
-    let brand = await brands.findOne({ name: brandName })
-    if (brand) {
-      await brands.findOneAndUpdate(
-        { name: brandName },
-        { $set: { logo: logo } },
-        { new: true },
-      )
-    } else {
-      brand = await brands.create({
-        name: brandName,
-        logo: logo,
-        deviceTypes: ['CTG3'],
-      })
+    const brandName = req.body.brandName.trim()
+    const deviceType = req.body.deviceType.trim()
+
+    const category = await categoryModel.findOne({ categoryCode: deviceType })
+    if (!category) {
+      return res.status(404).json({ success: false, message: 'Category not found' })
     }
 
-    res
-      .status(200)
-      .json({ data: brand, message: 'brand created successfully.' })
+    const duplicate = await isDuplicate(brandName, brands)
+    if (duplicate) {
+      return res.status(409).json({ success: false, message: 'Brand already exists', errors: { brandName: 'Brand already exists' } })
+    }
+
+    const logo = await s3Controller.uploadFileBuffer(req.files.brandImage[0])
+    const brand = await brands.create({
+      name: brandName,
+      logo,
+      viewOn: await nextViewOn(),
+      deviceTypes: [deviceType],
+    })
+
+    return res.status(201).json({ success: true, message: 'Brand created successfully', data: brand })
   } catch (error) {
-    safeLog.info(error)
-    res.status(500).json({ message: error.message })
+    safeLog.error('create brand error:', error)
+    return res.status(500).json({ success: false, message: error.message })
   }
 }
 
 const updateBrand = async (req, res) => {
   try {
-    const brandName = req.body.brandName
-    const { brandImage } = req?.files
-    const brandUpd = JSON.parse(req.body.brandUpd)
+    const { brandId, brandName } = req.body
+    const deviceType = req.body.deviceType?.trim()
 
-    const brand = await brands.findOne({ name: brandName })
-    const logo = brandImage
-      ? await s3Controller.uploadFile(brandImage[0])
-      : brand.logo
-    brandUpd.logo = logo
-    await brands.findOneAndUpdate(
-      { name: brandName },
-      { $set: brandUpd },
-      { new: true },
-    )
+    const brand = await brands.findById(brandId)
+    if (!brand) {
+      return res.status(404).json({ success: false, message: 'Brand not found' })
+    }
 
-    res
-      .status(200)
-      .json({ data: brandUpd, message: 'brand updated successfully.' })
+    if (deviceType) {
+      const category = await categoryModel.findOne({ categoryCode: deviceType })
+      if (!category) {
+        return res.status(404).json({ success: false, message: 'Category not found' })
+      }
+    }
+
+    const duplicate = await isDuplicate(brandName, brands)
+    if (duplicate && duplicate._id.toString() !== brandId) {
+      return res.status(409).json({ success: false, message: 'Brand already exists', errors: { brandName: 'Brand already exists' } })
+    }
+
+    const update = { name: brandName }
+    if (req.files?.brandImage?.[0]) {
+      update.logo = await s3Controller.uploadFileBuffer(req.files.brandImage[0])
+    }
+    if (deviceType && !brand.deviceTypes.includes(deviceType)) {
+      update.deviceTypes = [...brand.deviceTypes, deviceType]
+    }
+
+    const updated = await brands.findByIdAndUpdate(brandId, { $set: update }, { new: true })
+    return res.status(200).json({ success: true, message: 'Brand updated successfully', data: updated })
   } catch (error) {
-    safeLog.info(error)
-    res.status(500).json({ message: error.message })
+    safeLog.error('updateBrand error:', error)
+    return res.status(500).json({ success: false, message: error.message })
   }
 }
 
 const createModel = async (req, res) => {
   try {
-    const modal = await modelsModel.create(req.body)
-    res
-      .status(200)
-      .json({ data: modal, message: 'brand created successfully.' })
+    const { brandId, type, name, series } = req.body
+    const variants = typeof req.body.variants === 'string' ? JSON.parse(req.body.variants) : req.body.variants
+
+    const brand = await brands.findById(brandId)
+    if (!brand) {
+      return res.status(404).json({ success: false, message: 'Brand not found' })
+    }
+
+    const category = await categoryModel.findOne({ categoryCode: type })
+    if (!category) {
+      return res.status(404).json({ success: false, message: 'Category not found' })
+    }
+
+    const duplicate = await modelsModel.findOne({
+      brandId,
+      type,
+      name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
+    })
+    if (duplicate) {
+      return res.status(409).json({ success: false, message: 'Model already exists', errors: { name: 'Model already exists' } })
+    }
+
+    const phonePhotos = await uploadPhotos(req.files)
+    const model = await modelsModel.create({
+      brandId,
+      type,
+      name,
+      series: series || '',
+      config: variants.map(({ storage, RAM }) => ({ storage, RAM: RAM || '' })),
+      phonePhotos,
+    })
+
+    if (!brand.deviceTypes.includes(type)) {
+      brand.deviceTypes.push(type)
+      await brand.save()
+    }
+
+    return res.status(201).json({ success: true, message: 'Model created successfully', data: model })
   } catch (error) {
-    res.status(500).json({ message: error.message })
+    safeLog.error('createModel error:', error)
+    return res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+const updateModel = async (req, res) => {
+  try {
+    const { id } = req.params
+    const { name, series } = req.body
+    const variants = typeof req.body.variants === 'string' ? JSON.parse(req.body.variants) : req.body.variants
+
+    const model = await modelsModel.findById(id)
+    if (!model) {
+      return res.status(404).json({ success: false, message: 'Model not found' })
+    }
+
+    if (req.body.brandId && req.body.brandId !== model.brandId.toString()) {
+      const brand = await brands.findById(req.body.brandId)
+      if (!brand) return res.status(404).json({ success: false, message: 'Brand not found' })
+    }
+    if (req.body.type && req.body.type !== model.type) {
+      const category = await categoryModel.findOne({ categoryCode: req.body.type })
+      if (!category) return res.status(404).json({ success: false, message: 'Category not found' })
+    }
+
+    const duplicate = await modelsModel.findOne({
+      brandId: model.brandId,
+      type: model.type,
+      name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
+      _id: { $ne: model._id },
+    })
+    if (duplicate) {
+      return res.status(409).json({ success: false, message: 'Model already exists', errors: { name: 'Model already exists' } })
+    }
+
+    const existingVariants = (model.config || []).map((variant) => {
+      if (!variant.variantId) variant.variantId = new mongoose.Types.ObjectId()
+      return variant
+    })
+    const existingById = new Map(
+      existingVariants.filter((variant) => variant.variantId).map((variant) => [variant.variantId.toString(), variant]),
+    )
+    const submittedVariants = []
+    const changes = []
+
+    for (const variant of variants) {
+      const existing = variant.variantId
+        ? existingById.get(variant.variantId.toString())
+        : existingVariants.find(
+            (item) => item.storage === variant.storage && (item.RAM || '') === (variant.RAM || ''),
+          )
+
+      submittedVariants.push({
+        ...(existing ? { variantId: existing.variantId } : {}),
+        storage: variant.storage,
+        RAM: variant.RAM || '',
+        price: existing ? existing.price : undefined,
+      })
+
+      if (existing && (existing.storage !== variant.storage || (existing.RAM || '') !== (variant.RAM || ''))) {
+        changes.push({
+          oldStorage: existing.storage,
+          oldRam: existing.RAM || '',
+          storage: variant.storage,
+          ram: variant.RAM || '',
+        })
+      }
+    }
+
+    const submittedIds = new Set(
+      submittedVariants.filter((variant) => variant.variantId).map((variant) => variant.variantId.toString()),
+    )
+    const removedVariants = existingVariants.filter((variant) => !submittedIds.has(variant.variantId?.toString()))
+
+    for (const variant of removedVariants) {
+      const priceCount = await gradePriceModel.countDocuments({ modelId: model._id, storage: variant.storage, RAM: variant.RAM || '' })
+      const leadCount = await leadsModel.countDocuments({ modelId: model._id, storage: variant.storage, ram: variant.RAM || '' })
+      if (priceCount > 0 || leadCount > 0) {
+        return res.status(409).json({
+          success: false,
+          message: `Variant ${variant.storage}${variant.RAM ? ` / ${variant.RAM}` : ''} cannot be removed because prices or leads are linked to it`,
+        })
+      }
+    }
+
+    for (const change of changes) {
+      await gradePriceModel.updateMany(
+        { modelId: model._id, storage: change.oldStorage, RAM: change.oldRam },
+        { $set: { storage: change.storage, RAM: change.ram } },
+      )
+    }
+
+    const uploadedPhotos = await uploadPhotos(req.files)
+    model.name = name
+    model.series = series || ''
+    model.config = submittedVariants
+    model.phonePhotos = { ...(model.phonePhotos?.toObject ? model.phonePhotos.toObject() : model.phonePhotos), ...uploadedPhotos }
+    await model.save()
+
+    return res.status(200).json({ success: true, message: 'Model updated successfully', data: model })
+  } catch (error) {
+    safeLog.error('updateModel error:', error)
+    return res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+const getAdminModels = async (req, res) => {
+  try {
+    const { brandId, type, search = '', series = '', page, limit } = req.query
+    const objectIdValue = new mongoose.Types.ObjectId(brandId)
+
+    const match = { brandId: objectIdValue, type }
+    if (search) match.name = { $regex: escapeRegex(search), $options: 'i' }
+    if (series) match.series = { $regex: escapeRegex(series), $options: 'i' }
+
+    const seriesAggregation = await modelsModel.aggregate([
+      { $match: { brandId: objectIdValue, type } },
+      { $group: { _id: '$series' } },
+      { $sort: { _id: 1 } },
+    ])
+    const seriesList = [
+      { name: 'All', seriesKey: '' },
+      ...seriesAggregation
+        .filter((item) => item._id)
+        .map((item) => ({ name: item._id, seriesKey: item._id })),
+    ]
+
+    const basePipeline = [
+      { $match: match },
+      { $addFields: { allConfig: '$config' } },
+      { $sort: { name: 1, series: 1 } },
+      { $unwind: '$config' },
+      {
+        $lookup: {
+          from: 'brands',
+          localField: 'brandId',
+          foreignField: '_id',
+          as: 'brandInfo',
+        },
+      },
+      { $unwind: { path: '$brandInfo', preserveNullAndEmptyArrays: true } },
+    ]
+
+    const [countResult] = await modelsModel.aggregate([...basePipeline, { $count: 'total' }])
+    const total = countResult?.total || 0
+
+    const rows = await modelsModel.aggregate([
+      ...basePipeline,
+      { $skip: (page - 1) * limit },
+      { $limit: limit },
+      {
+        $project: {
+          _id: 1,
+          variantId: '$config.variantId',
+          modelName: '$name',
+          brand: '$brandInfo.name',
+          series: { $ifNull: ['$series', ''] },
+          storage: { $ifNull: ['$config.storage', ''] },
+          RAM: { $ifNull: ['$config.RAM', ''] },
+          image: { $ifNull: ['$phonePhotos.front', ''] },
+          variants: { $ifNull: ['$allConfig', []] },
+          phonePhotos: {
+            front: { $ifNull: ['$phonePhotos.front', ''] },
+            back: { $ifNull: ['$phonePhotos.back', ''] },
+            upFront: { $ifNull: ['$phonePhotos.upFront', ''] },
+            downFront: { $ifNull: ['$phonePhotos.downFront', ''] },
+          },
+        },
+      },
+    ])
+
+    return res.status(200).json({
+      success: true,
+      message: 'Models fetched successfully',
+      data: rows,
+      seriesList,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    })
+  } catch (error) {
+    safeLog.error('getAdminModels error:', error)
+    return res.status(500).json({ success: false, message: error.message })
   }
 }
 
@@ -362,6 +619,8 @@ export default {
   create,
   updateBrand,
   createModel,
+  updateModel,
+  getAdminModels,
   getBrands,
   getAllBrandsModels,
   SelectedBrandModels,

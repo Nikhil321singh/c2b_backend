@@ -18,6 +18,10 @@ const modelSchema = new Schema(
     },
     config: [
       {
+        variantId: {
+          type: Schema.Types.ObjectId,
+          default: () => new mongoose.Types.ObjectId(),
+        },
         storage: String,
         RAM: String,
         price: Number,

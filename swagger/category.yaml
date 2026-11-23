@@ -34,3 +34,114 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /api/category/add:
+    post:
+      tags:
+        - Category
+      summary: Add category
+      description: Create a new category. Super Admin only.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - categoryName
+                - categoryIcon
+              properties:
+                categoryName:
+                  type: string
+                  example: Phone
+                categoryIcon:
+                  type: string
+                  format: binary
+                  description: Category icon image (jpg, png, webp; max 2 MB)
+      responses:
+        '201':
+          description: Category created successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
+        '400':
+          description: Validation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Access denied - Super Admin only
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Category already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/category/update:
+    post:
+      tags:
+        - Category
+      summary: Update category
+      description: Update category name and/or icon. Super Admin only.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - categoryCode
+                - categoryName
+              properties:
+                categoryCode:
+                  type: string
+                  example: CTG1
+                categoryName:
+                  type: string
+                  example: Phone
+                categoryIcon:
+                  type: string
+                  format: binary
+                  description: Replacement category icon image (optional)
+      responses:
+        '200':
+          description: Category updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
+        '400':
+          description: Validation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Access denied - Super Admin only
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Category not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Category already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
