@@ -251,6 +251,8 @@ const ROLE_PERMISSIONS = {
     PERMISSIONS.LEAD_SET_UPLOAD_IMAGE,
     // Offer
     'offer:getOfferList',
+    // Pending Devices
+    'pendingDevice:updateStatus',
     // Profile
     PERMISSIONS.PROFILE_DELETE_IMAGE,
     PERMISSIONS.PROFILE_EDIT_USER,

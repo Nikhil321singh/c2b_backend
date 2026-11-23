@@ -477,6 +477,7 @@ const processQueryAndScoping = (req, loggedInUser, isSuperAdmin) => {
     is_selled,
     id,
     companyId,
+    status,
   } = req.query
 
   let { store } = req.query
@@ -495,6 +496,14 @@ const processQueryAndScoping = (req, loggedInUser, isSuperAdmin) => {
 
   // Base query
   const query = buildQuery(id, null, userId, is_selled, startDate, endDate)
+
+  if (status === 'Cancelled') {
+    query.status = 'Cancelled'
+  } else if (status === 'notCancelled') {
+    query.status = { $ne: 'Cancelled' }
+  } else if (status) {
+    query.status = status
+  }
 
   // Company scoping
   const companyScopingResult = applyCompanyScoping(
@@ -763,6 +772,9 @@ const findAll = async (req, res) => {
 
 const findAllSelled = async (req, res) => {
   req.query.is_selled = true
+  if (!req.query.status && !req.query.id) {
+    req.query.status = 'notCancelled'
+  }
   return findAll(req, res)
 }
 
@@ -972,7 +984,17 @@ async function lifecycleReport(req, res, eventType, dataKey) {
         },
       },
     ]
-    const aggregationPipeline = [...orderPipe, { $sort: { createdAt: -1 } }]
+    // Cancelled leads are sold leads, so the default "not sold" filter from
+    // orderPipe must be lifted for the Cancelled tab.
+    const requestedStatus = (req.query.status || '').trim()
+    const basePipe =
+      eventType === LITERALS.EVENT_ORDER_CREATED &&
+      requestedStatus === 'Cancelled'
+        ? orderPipe.filter(
+            (stage) => !(stage.$match && stage.$match['lead.is_selled'] === false),
+          )
+        : orderPipe
+    const aggregationPipeline = [...basePipe, { $sort: { createdAt: -1 } }]
 
     // Apply role-based store filtering
     applyStoreAndCompanyScopingToLifecycle(
@@ -982,6 +1004,17 @@ async function lifecycleReport(req, res, eventType, dataKey) {
       loggedInUser,
       store,
     )
+
+    // Cancelled leads are hidden by default on the Customer Table. They are
+    // returned only when the Cancelled tab explicitly asks for them.
+    if (eventType === LITERALS.EVENT_ORDER_CREATED) {
+      aggregationPipeline.push({
+        $match:
+          requestedStatus === 'Cancelled'
+            ? { 'lead.status': 'Cancelled' }
+            : { 'lead.status': { $ne: 'Cancelled' } },
+      })
+    }
 
     // Apply search filter
     if (search) {
