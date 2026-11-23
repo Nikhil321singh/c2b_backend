@@ -28,6 +28,14 @@ leadsRoute
     leadsController.findAllSelled,
   )
   .get(
+    '/findAllSelled/download',
+    verifyToken,
+    companyScopingMiddleware,
+    applyFieldLevelAccess,
+    decryptResponsePII,
+    leadsController.findAllSelledDownload,
+  )
+  .get(
     '/findLeadById',
     verifyToken,
     companyScopingMiddleware,
