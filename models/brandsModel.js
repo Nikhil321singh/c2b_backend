@@ -20,6 +20,10 @@ const brandSchema = new Schema(
     deviceTypes: {
       type: [String],
       required: true
+    },
+    isAdminAdded: {
+      type: Boolean,
+      default: false
     }
   },
   { timestamps: true }

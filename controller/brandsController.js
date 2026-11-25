@@ -83,6 +83,7 @@ const create = async (req, res) => {
       logo,
       viewOn: await nextViewOn(),
       deviceTypes: [deviceType],
+      isAdminAdded: true,
     })
 
     return res.status(201).json({ success: true, message: 'Brand created successfully', data: brand })
@@ -114,7 +115,7 @@ const updateBrand = async (req, res) => {
       return res.status(409).json({ success: false, message: BRAND_ALREADY_EXISTS, errors: { brandName: BRAND_ALREADY_EXISTS } })
     }
 
-    const update = { name: brandName }
+    const update = { name: brandName, isAdminAdded: true }
     if (req.files?.brandImage?.[0]) {
       update.logo = await s3Controller.uploadFileBuffer(req.files.brandImage[0])
     }
