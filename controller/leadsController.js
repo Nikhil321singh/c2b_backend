@@ -5,7 +5,6 @@ import {
   companyIdsOf,
   isSubAdmin,
 } from '../utils/companyAccess.js'
-import xlsx from 'xlsx'
 import leads from '../models/leadsModel.js'
 import modelsModel from '../models/modelsModel.js'
 import { CORE2 } from '../const.js'
@@ -56,6 +55,8 @@ const DOWNLOAD_PROJECTION = {
   actualPrice: 1,
   price: 1,
   uniqueCode: 1,
+  status: 1,
+  reason: 1,
   documentId: { IMEI: 1 },
   userId: { email: 1 },
   store: { storeName: 1, 'companyId.name': 1 },
@@ -546,7 +547,7 @@ const processQueryAndScoping = (req, loggedInUser, isSuperAdmin) => {
     query.status = 'Cancelled'
   } else if (status === 'notCancelled') {
     query.status = { $ne: 'Cancelled' }
-  } else if (status) {
+  } else if (typeof status === 'string' && status) {
     query.status = status
   }
 
@@ -584,77 +585,7 @@ const logLeadPIIAccess = (req, userRole, action, extra = {}) => {
 
 const serialize = (data) => JSON.parse(JSON.stringify(data))
 
-const processLeadQNA = (qnaArray) => {
-  const questionData = {}
-  let index = 1
-
-  if (!qnaArray?.[0] || typeof qnaArray[0] !== 'object') {
-    return questionData
-  }
-
-  for (const group in qnaArray[0]) {
-    if (Array.isArray(qnaArray[0][group])) {
-      qnaArray[0][group].forEach((qna) => {
-        questionData[`Q${index}. ${qna?.quetion}`] = qna?.key
-        index++
-      })
-    }
-  }
-
-  return questionData
-}
-
-const processLeadDeviceReport = (deviceReport) => {
-  if (!deviceReport || typeof deviceReport !== 'object') {
-    return 'N/A'
-  }
-
-  const selectedIssues = Object.entries(deviceReport)
-    .filter(
-      ([, value]) => value === true || value === 'Yes' || value === 'true',
-    )
-    .map(([key]) => key)
-
-  return selectedIssues.length > 0 ? selectedIssues.join(', ') : 'No Issues'
-}
-
-const getLeadVariant = (lead) => {
-  if (lead?.modelId?.type !== 'CTG1') {
-    return '-'
-  }
-  return lead.storage && lead.ram
-    ? `${lead.ram}/${lead.storage}`
-    : lead.storage
-}
-
-const buildLeadDownloadWorkbook = (rows) => {
-  const formattedRows = rows.map((item) => ({
-    'Date Created': new Date(item?.createdAt).toLocaleDateString('en-IN'),
-    'Company Name':
-      item.companyId?.name || item.store?.companyId?.name || 'N/A',
-    'Purchase Grade': item.purchaseGrade || 'N/A',
-    'Store Name.': item.store?.storeName || 'N/A',
-    'Store user Mobile No.': item.phoneNumber,
-    'User Email': item.userId?.email,
-    'Customer Mobile No.': item.phoneNumber,
-    'Customer Name': item.name,
-    Product: item.modelId?.name,
-    Variant: getLeadVariant(item),
-    'Device Issues': processLeadDeviceReport(item.deviceReport),
-    Price: item.actualPrice,
-    'Final Price Offered to Customer': item?.price,
-    'Order Id': item?.uniqueCode,
-    'IMEI No.': item.documentId?.IMEI,
-    ...processLeadQNA(item?.QNA),
-  }))
-
-  const workbook = xlsx.utils.book_new()
-  const worksheet = xlsx.utils.json_to_sheet(formattedRows)
-  xlsx.utils.book_append_sheet(workbook, worksheet, 'data')
-  return xlsx.write(workbook, { bookType: 'xlsx', type: 'buffer' })
-}
-
-const sendLeadDownloadEmail = async (loggedInUser, rows) => {
+const sendLeadWorkbookEmail = async (loggedInUser, fileBuffer, recordCount) => {
   const appName = process.env.APP_NAME || 'Grest C2B'
   const generatedAt = new Date().toLocaleString('en-IN')
   const userName =
@@ -663,7 +594,6 @@ const sendLeadDownloadEmail = async (loggedInUser, rows) => {
       .filter(Boolean)
       .join(' ') ||
     'User'
-  const fileBuffer = buildLeadDownloadWorkbook(rows)
   const fileName = `Leads_Completed_${new Date().toISOString().slice(0, 10)}.xlsx`
 
   const info = await transporter.sendMail({
@@ -675,7 +605,7 @@ const sendLeadDownloadEmail = async (loggedInUser, rows) => {
         <h2>Leads Completed Sheet</h2>
         <p>Dear ${userName},</p>
         <p>Your requested Leads Completed sheet has been generated successfully and is attached to this email.</p>
-        <p><strong>Records:</strong> ${rows.length}</p>
+        <p><strong>Records:</strong> ${recordCount}</p>
         <p><strong>Generated On:</strong> ${generatedAt}</p>
         <p>If you did not request this report, please contact our support team at ${process.env.SUPPORT_EMAIL || 'support'}.</p>
         <p>In conclusion, this attachment contains the same Leads Completed data downloaded from your account and is intended only for your use.</p>
@@ -700,7 +630,7 @@ const sendLeadDownloadEmail = async (loggedInUser, rows) => {
 
   safeLog.info('Lead download email sent:', {
     messageId: info.messageId,
-    recordCount: rows.length,
+    recordCount,
   })
   return info
 }
@@ -867,9 +797,6 @@ const handleLeadDownload = async (
   loggedInUser,
   filters,
 ) => {
-  void page
-  void limit
-
   const { rid } = filters
   const FETCH_SUCCESS_MSG = 'Leads fetched successfully.'
   const shouldFilterIMEI = rid?.trim() && /^\d+$/.test(rid.trim())
@@ -890,7 +817,11 @@ const handleLeadDownload = async (
       { $sort: { createdAt: -1 } },
     )
   } else {
-    aggregationPipeline.push({ $sort: { createdAt: -1, _id: -1 } })
+    aggregationPipeline.push(
+      { $sort: { createdAt: -1, _id: -1 } },
+      { $skip: page * limit },
+      { $limit: limit },
+    )
   }
 
   const data = await leads.aggregate(aggregationPipeline, {
@@ -906,18 +837,42 @@ const handleLeadDownload = async (
     })
   }
 
-  res.status(200).json({
+  return res.status(200).json({
     data: serialize(data),
     totalCounts: data.length,
     message: FETCH_SUCCESS_MSG,
   })
+}
 
-  if (loggedInUser?.email && data.length > 0) {
-    void sendLeadDownloadEmail(loggedInUser, data).catch((emailError) => {
-      safeLog.error('Failed to send lead download email:', {
-        error: emailError.message,
-      })
+const sendLeadReportEmail = async (req, res) => {
+  try {
+    const loggedInUser = req.user
+
+    if (!loggedInUser?.email) {
+      return handleForbidden(res)
+    }
+
+    if (!req.file?.buffer) {
+      return res.status(400).json({ message: 'No report file provided.' })
+    }
+
+    const recordCount = Number(req.body?.recordCount) || 0
+    logLeadPIIAccess(req, loggedInUser.role, 'VIEW_LEAD_LIST', {
+      resourceType: 'leads',
+      recordCount,
+      piiFields: ['aadharNumber', 'phoneNumber', 'emailId', 'name', 'IMEI'],
     })
+    await sendLeadWorkbookEmail(loggedInUser, req.file.buffer, recordCount)
+    return res.status(200).json({
+      sent: true,
+      recordCount,
+      message: 'Lead report email sent.',
+    })
+  } catch (error) {
+    safeLog.error('Failed to send lead download email:', {
+      error: error.message,
+    })
+    return res.status(500).json({ message: error.message })
   }
 }
 
@@ -1024,6 +979,10 @@ const findAllSelled = async (req, res) => {
 
 const findAllSelledDownload = async (req, res) => {
   req.query.is_selled = true
+  // Same default as the Leads Completed list.
+  if (!req.query.status) {
+    req.query.status = 'notCancelled'
+  }
   return findAllDownload(req, res)
 }
 
@@ -1303,6 +1262,7 @@ export default {
   findAll,
   findAllSelled,
   findAllSelledDownload,
+  sendLeadReportEmail,
   findLeadById,
   calculatePriceAdmin,
   orderCreated,
