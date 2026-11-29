@@ -117,9 +117,12 @@ const finalizeCustomerSubmission = async (
       },
     },
   })
-  if (payout.status === PAYOUT_STATUS.PENDING_APPROVAL) {
-    await notifyPayoutApprovers(payout)
-  }
+  // Approval email turned off for now: sending mail is blocked on the current
+  // host, and waiting for it froze the customer's Confirm button (~2 min).
+  // Approvers see the payout under Customer Payouts > Pending approval.
+  // if (payout.status === PAYOUT_STATUS.PENDING_APPROVAL) {
+  //   await notifyPayoutApprovers(payout)
+  // }
   return publicPayout(payout)
 }
 
