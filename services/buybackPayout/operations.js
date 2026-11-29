@@ -405,6 +405,20 @@ const reconcilePayout = async (payout) => {
   await completeReceipt(payout)
 }
 
+// Statuses in which the customer has not yet entered and confirmed their
+// UPI ID or bank details (an expired link was never submitted either).
+export const CUSTOMER_NOT_SUBMITTED_STATUSES = [
+  PAYOUT_STATUS.AWAITING_VPA,
+  PAYOUT_STATUS.EXPIRED,
+]
+
+// The lead's payout, only while the customer has not submitted their details.
+export const findPayoutAwaitingCustomer = (leadId) =>
+  BuybackPayout.findOne({
+    leadId,
+    status: { $in: CUSTOMER_NOT_SUBMITTED_STATUSES },
+  })
+
 export const createPayoutForPurchase = async ({
   lead,
   initiatedBy,
