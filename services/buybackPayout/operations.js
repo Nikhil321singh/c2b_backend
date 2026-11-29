@@ -412,6 +412,9 @@ export const CUSTOMER_NOT_SUBMITTED_STATUSES = [
   PAYOUT_STATUS.EXPIRED,
 ]
 
+// The lead's payout (one per lead), whatever its status.
+export const findPayoutForLead = (leadId) => BuybackPayout.findOne({ leadId })
+
 // The lead's payout, only while the customer has not submitted their details.
 export const findPayoutAwaitingCustomer = (leadId) =>
   BuybackPayout.findOne({

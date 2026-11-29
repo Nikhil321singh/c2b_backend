@@ -370,6 +370,9 @@ export const buildQueryParam = (phoneNumber, modelId, storage, ram, userId) => {
     ...(storage && { storage }),
     ...(ram && { ram }),
     is_selled: false,
+    // A lead with an HSBC payout (waiting for the customer) is not sold yet,
+    // but must never be re-quoted and overwritten.
+    payoutId: null,
   }
 }
 
