@@ -66,6 +66,7 @@ import { buildToUpdate } from './questionnaireHelpers.js'
 import {
   PayoutBusinessError,
   createPayoutForPurchase,
+  findPayoutAwaitingCustomer,
   getPayoutModeForStore,
   validatePayoutEligibility,
 } from '../services/buybackPayoutService.js'
@@ -537,6 +538,25 @@ const prepareLeadForSale = async (lead, body) => {
   return { negotiationError, payoutAmount }
 }
 
+// Sell clicked again (after Back or a refresh) while the customer has not yet
+// submitted their details: reopen the same payout screen so the sales user can
+// still send or resend the link. Pure.
+export const buildReopenedPayoutResponse = (lead, payout) => ({
+  success: true,
+  data: lead.modelId,
+  id: lead._id,
+  payout: {
+    id: payout._id,
+    amount: payout.amount,
+    status: payout.status,
+    statusMessage: payout.statusMessage,
+    approvalRequired: payout.approval?.required === true,
+    paymentLink: null,
+    notificationDelivered: payout.linkNotificationState === 'DELIVERED',
+  },
+  message: 'Payout is waiting for the customer to enter their payment details.',
+})
+
 const buildPayoutNotificationMessage = (notification) => {
   if (notification.pendingUserAction) {
     return 'Payout is ready. Click Pay Now to send the customer payment link.'
@@ -621,6 +641,14 @@ const itemPurchased = async (req, res) => {
     }
 
     if (leadFromDb.is_selled) {
+      // Until the customer enters and confirms their details, Sell again
+      // (after Back or a refresh) shows the same payout screen, not "sold out".
+      const waitingPayout = await findPayoutAwaitingCustomer(leadFromDb._id)
+      if (waitingPayout) {
+        return res
+          .status(200)
+          .json(buildReopenedPayoutResponse(leadFromDb, waitingPayout))
+      }
       return res
         .status(200)
         .json({ success: true, message: 'Item sold out', data: leadFromDb })
