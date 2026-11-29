@@ -6,7 +6,15 @@ import {
   assertWithinPayoutCeiling,
   identityHash,
   SUPPORTED_HSBC_MODES,
+  LEAD_WAITING_FOR_CUSTOMER_STATUS,
 } from './validation.js'
+
+// A lead waiting for the customer to confirm is not sold yet, but it must
+// still count towards the device cooldown and customer selling limit, or
+// unconfirmed links could be used to bypass them.
+export const SOLD_OR_WAITING_FOR_CUSTOMER = {
+  $or: [{ is_selled: true }, { status: LEAD_WAITING_FOR_CUSTOMER_STATUS }],
+}
 
 const getStorePayoutSettings = async (storeId) => {
   const store = await storeModel
@@ -93,12 +101,16 @@ const assertDeviceCooldown = async ({
     .findOne({
       _id: { $ne: lead._id },
       deviceIdentityHash,
-      is_selled: true,
-      $or: [
-        { soldAt: { $gte: cooldownStart } },
+      $and: [
+        SOLD_OR_WAITING_FOR_CUSTOMER,
         {
-          soldAt: { $exists: false },
-          updatedAt: { $gte: cooldownStart },
+          $or: [
+            { soldAt: { $gte: cooldownStart } },
+            {
+              soldAt: { $exists: false },
+              updatedAt: { $gte: cooldownStart },
+            },
+          ],
         },
       ],
     })
@@ -130,12 +142,16 @@ const assertCustomerSellLimit = async ({
   const previousSales = await leads.countDocuments({
     _id: { $ne: lead._id },
     customerIdentityHash,
-    is_selled: true,
-    $or: [
-      { soldAt: { $gte: windowStart } },
+    $and: [
+      SOLD_OR_WAITING_FOR_CUSTOMER,
       {
-        soldAt: { $exists: false },
-        createdAt: { $gte: windowStart },
+        $or: [
+          { soldAt: { $gte: windowStart } },
+          {
+            soldAt: { $exists: false },
+            createdAt: { $gte: windowStart },
+          },
+        ],
       },
     ],
   })

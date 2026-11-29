@@ -55,7 +55,7 @@ const waitingPayout = ({ provider = 'HSBC_IMPS', approval = true, expiresInMin =
 
 // Wires the fakes; returns what happened (lead updates, mails, lookups).
 const setup = (payout) => {
-  const seen = { leadUpdates: [], mails: 0, lookups: 0 }
+  const seen = { leadUpdates: [], soldMarks: [], mails: 0, lookups: 0 }
   fake(BuybackPayout, 'findOne', () => ({
     select: async () => {
       seen.lookups += 1
@@ -65,6 +65,11 @@ const setup = (payout) => {
   fake(leads, 'findByIdAndUpdate', async (id, update) => {
     seen.leadUpdates.push(update)
     return {}
+  })
+  // Marking the lead sold when the customer confirms.
+  fake(leads, 'updateOne', async (filter, update) => {
+    seen.soldMarks.push({ filter, update })
+    return { modifiedCount: 1 }
   })
   // A blocked mail server: a send would never finish.
   fake(transporter, 'sendMail', () => {
@@ -138,6 +143,32 @@ describe('Customer link submit: positive cases (no freeze, no email)', () => {
     expect(result.status).to.equal('PENDING_APPROVAL')
   })
 
+  it('customer confirms: the lead is marked SOLD now (Payment Pending, sold time = now)', async () => {
+    const payout = waitingPayout()
+    const seen = setup(payout)
+    const before = Date.now()
+    await submitCustomerBankDetails({ token: newToken(), ...GOOD_BANK })
+    expect(seen.soldMarks).to.have.length(1)
+    const { filter, update } = seen.soldMarks[0]
+    expect(String(filter._id)).to.equal(String(payout.leadId))
+    // Only a lead that is not sold yet: an old lead keeps its sold time.
+    expect(filter.is_selled).to.deep.equal({ $ne: true })
+    expect(update.$set).to.include({ is_selled: true, status: 'Payment Pending' })
+    expect(update.$set.soldAt.getTime()).to.be.at.least(before)
+  })
+
+  it('UPI confirm also marks the lead sold', async () => {
+    const restoreEnv = withUpiMock()
+    try {
+      const seen = setup(waitingPayout({ provider: 'HSBC_UPI', approval: false }))
+      await submitCustomerVpa({ token: newToken(), vpa: 'name@bank' })
+      expect(seen.soldMarks).to.have.length(1)
+      expect(seen.soldMarks[0].update.$set.is_selled).to.equal(true)
+    } finally {
+      restoreEnv()
+    }
+  })
+
   it('lead gets the payout status and a history entry', async () => {
     const payout = waitingPayout()
     const seen = setup(payout)
@@ -193,12 +224,14 @@ describe('Customer link submit: negative cases (clear message, nothing saved)', 
       expect(error.message).to.be.a('string').and.not.equal('')
       expect(payout.saves).to.equal(0)
       expect(seen.mails).to.equal(0)
+      expect(seen.soldMarks).to.have.length(0)
     })
   }
 
   it('expired link: "Payment link has expired" (410)', async () => {
-    setup(waitingPayout({ status: PAYOUT_STATUS.EXPIRED }))
+    const seen = setup(waitingPayout({ status: PAYOUT_STATUS.EXPIRED }))
     await expectRefused(submitCustomerBankDetails({ token: newToken(), ...GOOD_BANK }), 410, /expired/)
+    expect(seen.soldMarks).to.have.length(0)
   })
 
   it('missing or short token: "Invalid payment link" (404)', async () => {
@@ -240,13 +273,16 @@ describe('Customer link submit: rare cases', () => {
     expect(again.status).to.equal('PENDING_APPROVAL')
     expect(payout.beneficiaryAccountNumberEncrypted).to.equal(firstEncrypted)
     expect(payout.saves).to.equal(1)
+    // Marked sold once, not again on the second submit.
+    expect(seen.soldMarks).to.have.length(1)
     expect(seen.mails).to.equal(0)
   })
 
   it('link time ran out while the page was open: expires on submit (410), not saved', async () => {
     const payout = waitingPayout({ expiresInMin: -1 })
-    setup(payout)
+    const seen = setup(payout)
     await expectRefused(submitCustomerBankDetails({ token: newToken(), ...GOOD_BANK }), 410, /expired/)
+    expect(seen.soldMarks).to.have.length(0)
     expect(payout.status).to.equal('EXPIRED')
     expect(payout.beneficiaryAccountNumberEncrypted).to.equal(undefined)
   })

@@ -21,6 +21,7 @@ import {
   ROLE_MANAGER,
   ROLE_ADMIN_MANAGER,
   ROLE_ACCOUNTS_USER,
+  LEAD_PAYMENT_PENDING_STATUS,
 } from './validation.js'
 import { syncLeadStatus } from './processing.js'
 
@@ -106,6 +107,18 @@ const finalizeCustomerSubmission = async (
       : statusMessageReady
   await payout.save()
   await syncLeadStatus(payout)
+  // The customer has confirmed where to receive the money: the lead is sold
+  // now. A lead already sold earlier keeps its original sold time.
+  await leads.updateOne(
+    { _id: payout.leadId, is_selled: { $ne: true } },
+    {
+      $set: {
+        is_selled: true,
+        soldAt: new Date(),
+        status: LEAD_PAYMENT_PENDING_STATUS,
+      },
+    },
+  )
   await leads.findByIdAndUpdate(payout.leadId, {
     $push: {
       history: {

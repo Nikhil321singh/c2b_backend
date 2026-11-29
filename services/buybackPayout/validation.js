@@ -9,6 +9,12 @@ const ROLE_ADMIN_MANAGER = 'Admin Manager'
 // own company (list, approve / reject, pay, send to logistics). The company
 // check in access.js keeps them out of other companies.
 const ROLE_ACCOUNTS_USER = 'Accounts User'
+
+// HSBC payout mode: after Sell the lead waits for the customer to confirm
+// their UPI ID or bank details and is NOT sold yet. It becomes sold, with
+// status "Payment Pending", when the customer confirms.
+export const LEAD_WAITING_FOR_CUSTOMER_STATUS = 'Waiting for customer'
+export const LEAD_PAYMENT_PENDING_STATUS = 'Payment Pending'
 const ADMIN_ROLES = new Set([
   ROLE_SUPER_ADMIN,
   ROLE_COMPANY_ADMIN,

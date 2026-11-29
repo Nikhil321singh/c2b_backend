@@ -67,9 +67,12 @@ import {
   PayoutBusinessError,
   createPayoutForPurchase,
   findPayoutAwaitingCustomer,
+  findPayoutForLead,
+  CUSTOMER_NOT_SUBMITTED_STATUSES,
   getPayoutModeForStore,
   validatePayoutEligibility,
 } from '../services/buybackPayoutService.js'
+import { LEAD_WAITING_FOR_CUSTOMER_STATUS } from '../services/buybackPayout/validation.js'
 
 const create = async (req, res) => {
   try {
@@ -538,6 +541,30 @@ const prepareLeadForSale = async (lead, body) => {
   return { negotiationError, payoutAmount }
 }
 
+// Fields saved on the lead at Sell. A manual sale is sold straight away. With
+// an HSBC payout the lead is NOT sold yet: it waits for the customer to
+// confirm their details, and is marked sold at that moment (customer.js).
+// Pure.
+export const buildSaleLeadUpdate = (lead, { isHsbcPayout, payoutAmount }) => ({
+  price: lead.price,
+  bonusPrice: lead.bonusPrice,
+  slabBonusAmount: lead.slabBonusAmount,
+  negotiatedAmount: lead.negotiatedAmount,
+  slabApplied: lead.slabApplied,
+  couponDiscount: lead.couponDiscount,
+  exactValue: lead.exactValue,
+  quotedPrice: lead.quotedPrice,
+  actualPrice: lead.actualPrice,
+  tncVersion: lead.tncVersion,
+  ...(isHsbcPayout
+    ? {
+        is_selled: false,
+        status: LEAD_WAITING_FOR_CUSTOMER_STATUS,
+        payoutAmount,
+      }
+    : { is_selled: true, soldAt: lead.soldAt }),
+})
+
 // Sell clicked again (after Back or a refresh) while the customer has not yet
 // submitted their details: reopen the same payout screen so the sales user can
 // still send or resend the link. Pure.
@@ -567,6 +594,9 @@ const buildPayoutNotificationMessage = (notification) => {
   return 'Payout link created, but notification delivery failed.'
 }
 
+// MongoDB's duplicate key error: the lead already has a payout.
+const DUPLICATE_KEY_ERROR = 11000
+
 const createPayoutForPurchaseWithRollback = async ({
   lead,
   initiatedBy,
@@ -583,9 +613,20 @@ const createPayoutForPurchaseWithRollback = async ({
       amount,
     })
   } catch (error) {
-    // The lead is marked sold before the payout exists. Without this
-    // rollback a failed payout leaves a sold lead with nothing to pay it,
-    // and the is_selled guard above rejects every retry as "Item sold out".
+    // Two Sell clicks at the same moment: the other request created the
+    // payout first (one payout per lead). Keep the lead and show that payout.
+    if (error?.code === DUPLICATE_KEY_ERROR) {
+      const existing = await findPayoutForLead(lead._id)
+      if (existing) {
+        return {
+          payout: existing,
+          paymentLink: null,
+          notification: { delivered: false, reason: 'Payout already exists' },
+        }
+      }
+    }
+    // The lead is updated before the payout exists. Without this rollback a
+    // failed payout leaves a lead waiting for a customer with nothing to pay.
     await leads.findByIdAndUpdate(
       lead._id,
       buildSaleRollback(previousStatus),
@@ -654,6 +695,22 @@ const itemPurchased = async (req, res) => {
         .json({ success: true, message: 'Item sold out', data: leadFromDb })
     }
 
+    // The lead already has an HSBC payout but is not sold yet (the customer
+    // has not confirmed their details). Sell again (Back / refresh) reopens
+    // that payout; nothing is re-priced or created again. This check comes
+    // before the store mode, so a later mode change cannot add a second sale.
+    const existingPayout = await findPayoutForLead(leadFromDb._id)
+    if (existingPayout) {
+      if (CUSTOMER_NOT_SUBMITTED_STATUSES.includes(existingPayout.status)) {
+        return res
+          .status(200)
+          .json(buildReopenedPayoutResponse(leadFromDb, existingPayout))
+      }
+      return res
+        .status(200)
+        .json({ success: true, message: 'Item sold out', data: leadFromDb })
+    }
+
     const lead = await decryptPIIFields(leadFromDb, PII_FIELDS_TO_ENCRYPT)
     safeLog.info('Decrypted lead for invoice generation')
 
@@ -687,23 +744,7 @@ const itemPurchased = async (req, res) => {
       })
     }
 
-    const leadUpdate = {
-      price: lead.price,
-      bonusPrice: lead.bonusPrice,
-      slabBonusAmount: lead.slabBonusAmount,
-      negotiatedAmount: lead.negotiatedAmount,
-      slabApplied: lead.slabApplied,
-      couponDiscount: lead.couponDiscount,
-      exactValue: lead.exactValue,
-      quotedPrice: lead.quotedPrice,
-      actualPrice: lead.actualPrice,
-      is_selled: lead.is_selled,
-      soldAt: lead.soldAt,
-      tncVersion: lead.tncVersion,
-      ...(isHsbcPayout
-        ? { status: 'Payment Pending', payoutAmount }
-        : {}),
-    }
+    const leadUpdate = buildSaleLeadUpdate(lead, { isHsbcPayout, payoutAmount })
 
     if (isHsbcPayout) {
       const payoutResult = await createPayoutForPurchaseWithRollback({
@@ -1013,6 +1054,8 @@ const calculatePriceWatch = async (req, res) => {
       modelId,
       userId: req.userId,
       is_selled: false,
+      // Never re-quote (overwrite) a lead that has an HSBC payout.
+      payoutId: null,
     }
     const obj = {
       QNA,
