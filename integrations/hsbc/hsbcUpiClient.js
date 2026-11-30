@@ -3,7 +3,8 @@ import fs from 'fs'
 import https from 'https'
 import axios from 'axios'
 
-const DEFAULT_BASE_URL = 'https://upiapi-uat.hsbc.co.in'
+// HSBC moved its UPI UAT host to the .bank.in domain (confirmed by HSBC).
+const DEFAULT_BASE_URL = 'https://upiapi-uat.hsbc.bank.in'
 const DEFAULT_TIMEOUT_MS = 30000
 
 export class HsbcUpiConfigurationError extends Error {}
@@ -37,7 +38,9 @@ const getConfig = () => ({
     process.env.HSBC_UPI_PAY_PATH || '/upi/api/v2/mePayRefundApi',
   statusPaths: (
     process.env.HSBC_UPI_STATUS_PATHS ||
-    '/upi/v2/mePayTransQuery,/upi/api/v2/mePayTransQuery'
+    // meTransQuery is the status path on upiapi-uat.hsbc.bank.in; the older
+    // mePayTransQuery paths are fallbacks, tried only after a 400/404.
+    '/upi/api/v2/meTransQuery,/upi/v2/mePayTransQuery,/upi/api/v2/mePayTransQuery'
   )
     .split(',')
     .map((value) => value.trim())
@@ -163,7 +166,10 @@ const decodeResponse = (data, config) => {
   if (!encrypted) {
     return data.apiResp || data
   }
-  return decryptUpiKitMessage(encrypted, config)
+  // The decrypted status answer is wrapped in apiResp (validate and pay
+  // answers are not); unwrap it the same way as a plain answer.
+  const decrypted = decryptUpiKitMessage(encrypted, config)
+  return decrypted?.apiResp || decrypted
 }
 
 const post = async (path, payload, config) => {

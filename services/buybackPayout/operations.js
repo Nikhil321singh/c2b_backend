@@ -47,6 +47,7 @@ import { getStorePayoutSettings, requiresApproval } from './settings.js'
 import {
   syncLeadStatus,
   applyProviderResult,
+  isUpiStatusNotFound,
   applyImpsResult,
   applyNeftResult,
   getLeadForNotification,
@@ -384,12 +385,14 @@ const enquirePayoutRailStatus = async (payout) => {
     payout.attempts.push({
       requestReference: enquiryReference,
       httpStatus: response.httpStatus,
-      outcome: `AUTO_STATUS_${response.data?.transStatus || 'UNKNOWN'}`,
+      outcome: isUpiStatusNotFound(response.data || {})
+        ? 'AUTO_STATUS_NOT_FOUND'
+        : `AUTO_STATUS_${response.data?.transStatus || 'UNKNOWN'}`,
       responseCode: response.data?.respCode,
       responseMessage: response.data?.transMessage,
     })
     payout.lastStatusCheckedAt = new Date()
-    await applyProviderResult(payout, response.data || {})
+    await applyProviderResult(payout, response.data || {}, { statusEnquiry: true })
   }
 }
 
@@ -734,12 +737,14 @@ export const refreshPayoutStatus = async ({ payoutId, actorId }) => {
     actorId,
     requestReference: enquiryReference,
     httpStatus: response.httpStatus,
-    outcome: `STATUS_${response.data?.transStatus || 'UNKNOWN'}`,
+    outcome: isUpiStatusNotFound(response.data || {})
+      ? 'STATUS_NOT_FOUND'
+      : `STATUS_${response.data?.transStatus || 'UNKNOWN'}`,
     responseCode: response.data?.respCode,
     responseMessage: response.data?.transMessage,
   })
   payout.lastStatusCheckedAt = new Date()
-  await applyProviderResult(payout, response.data || {})
+  await applyProviderResult(payout, response.data || {}, { statusEnquiry: true })
   await completeReceipt(payout)
   return payout
 }
