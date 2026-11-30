@@ -29,17 +29,47 @@ const syncLeadStatus = (payout) =>
       : {}),
   })
 
-const applyProviderResult = async (payout, result) => {
-  payout.providerResponseCode = result.respCode || ''
-  payout.providerStatus = result.transStatus || ''
+// HSBC fills unknown fields with "NA"; such a value is not a real id.
+const realValue = (value) => {
+  const text = String(value ?? '').trim()
+  return text && text.toUpperCase() !== 'NA' ? text : ''
+}
+
+// A UPI status enquiry that found no record of the payment: HSBC answers
+// "P" / "FAILURE" with "NA" in place of the code and RRN. The payment is not
+// confirmed either way, so it must not be shown as failed or overwrite ids.
+export const isUpiStatusNotFound = (result = {}) =>
+  !['S', 'F', 'R'].includes(result.transStatus) &&
+  !realValue(result.respCode) &&
+  !realValue(result.transRRN) &&
+  !realValue(result.newTransRRN)
+
+export const UPI_STATUS_NOT_FOUND_MESSAGE =
+  'HSBC has not confirmed this payment yet. Do not retry the payment; check status again later.'
+
+const applyUpiStatusNotFound = async (payout) => {
+  // Keep the stored HSBC code, RRN and ids; only the message changes.
+  payout.status = PAYOUT_STATUS.STATUS_UNKNOWN
+  payout.statusMessage = UPI_STATUS_NOT_FOUND_MESSAGE
+  await payout.save()
+  await syncLeadStatus(payout)
+  return payout
+}
+
+const applyProviderResult = async (payout, result, { statusEnquiry = false } = {}) => {
+  if (statusEnquiry && isUpiStatusNotFound(result)) {
+    return applyUpiStatusNotFound(payout)
+  }
+  payout.providerResponseCode = realValue(result.respCode)
+  payout.providerStatus = realValue(result.transStatus)
   payout.providerMessage = result.transMessage || result.respMessage || ''
-  payout.providerReferenceNo = result.refNo || payout.providerReferenceNo
+  payout.providerReferenceNo = realValue(result.refNo) || payout.providerReferenceNo
   payout.providerTransactionId =
-    result.newTransId || result.transId || payout.providerTransactionId
+    realValue(result.newTransId) || realValue(result.transId) || payout.providerTransactionId
   payout.providerTransactionRrn =
-    result.newTransRRN || result.transRRN || payout.providerTransactionRrn
+    realValue(result.newTransRRN) || realValue(result.transRRN) || payout.providerTransactionRrn
   payout.providerApprovalNo =
-    result.transApprNo || result.approvalNumber || payout.providerApprovalNo
+    realValue(result.transApprNo) || realValue(result.approvalNumber) || payout.providerApprovalNo
 
   if (result.respCode === '00' && result.transStatus === 'S') {
     payout.status = PAYOUT_STATUS.SUCCESS
