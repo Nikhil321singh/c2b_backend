@@ -375,6 +375,21 @@ export const createStorePaymentRequest = async ({ actorId, leadIds }) => {
   return lotPopulate(devicesLotModel.findById(lot._id)).lean()
 }
 
+const LIST_STATUS_VALUES = [
+  ...Object.values(STORE_PAYMENT_STATUSES),
+  CLAIM_STATUS,
+]
+const OBJECT_ID_TEXT = /^[a-f\d]{24}$/i
+const DATE_ONLY_TEXT = /^\d{4}-\d{2}-\d{2}$/
+
+const knownValue = (value, allowed) =>
+  typeof value === 'string' && allowed.includes(value) ? value : null
+
+const plainId = (value) =>
+  typeof value === 'string' && OBJECT_ID_TEXT.test(value.trim())
+    ? value.trim()
+    : null
+
 const buildListScope = (actor, query) => {
   // Lots handed to logistics from Customer Payouts are already settled with
   // the customer; they are not store payment requests.
@@ -386,8 +401,25 @@ const buildListScope = (actor, query) => {
   if ([ROLES.STORE_ADMIN, ROLES.MANAGER, 'Admin'].includes(actor.role)) {
     filter.storeId = { $in: actorStoreIds(actor) }
   }
-  if (query.status) {
-    filter.paymentStatus = query.status
+  // Only known values are used; anything else (including query operators
+  // such as status[$ne]=) is ignored.
+  const status = knownValue(query.status, LIST_STATUS_VALUES)
+  if (status) {
+    filter.paymentStatus = status
+  }
+  const mode = knownValue(query.paymentMode, Object.values(STORE_PAYMENT_MODES))
+  if (mode) {
+    filter.paymentMode = mode
+  }
+  // Company: Super Admin / Accounts User may pick any company. Other roles
+  // stay on their own company; picking another one shows nothing.
+  const pickedCompany = plainId(query.companyId)
+  if (pickedCompany) {
+    if (ALL_COMPANY_ROLES.has(actor.role)) {
+      filter.companyId = new mongoose.Types.ObjectId(pickedCompany)
+    } else if (String(actor.companyId) !== pickedCompany) {
+      filter.companyId = { $in: [] }
+    }
   }
   if (query.storeId) {
     if (!mongoose.Types.ObjectId.isValid(query.storeId)) {
@@ -406,19 +438,52 @@ const buildListScope = (actor, query) => {
 
 const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
+// A YYYY-MM-DD day from the date picker is a day in India time (the server
+// clock may be UTC). Other date texts keep the server-clock behaviour.
+const isDayText = (value) => typeof value === 'string' && DATE_ONLY_TEXT.test(value)
+
 const startOfDay = (value) => {
+  if (isDayText(value)) {
+    return new Date(`${value}T00:00:00.000+05:30`)
+  }
   const date = new Date(value)
   date.setHours(0, 0, 0, 0)
   return date
 }
 
 const endOfDay = (value) => {
+  if (isDayText(value)) {
+    return new Date(`${value}T23:59:59.999+05:30`)
+  }
   const date = new Date(value)
   date.setHours(23, 59, 59, 999)
   return date
 }
 
-const isValidDate = (value) => value && !Number.isNaN(new Date(value).getTime())
+// Only text dates count; days that do not exist (2026-02-30) are refused.
+const isValidDate = (value) => {
+  if (typeof value !== 'string' || !value.trim()) {
+    return false
+  }
+  if (isDayText(value)) {
+    const check = new Date(`${value}T00:00:00.000Z`)
+    return !Number.isNaN(check.getTime()) && check.toISOString().slice(0, 10) === value
+  }
+  return !Number.isNaN(new Date(value).getTime())
+}
+
+const applyDateRange = (filter, field, fromValue, toValue, label) => {
+  if (!fromValue && !toValue) {
+    return
+  }
+  if (!isValidDate(fromValue) || !isValidDate(toValue)) {
+    throw new StorePaymentError(`${label}: choose both a valid from and to date`)
+  }
+  if (startOfDay(fromValue) > endOfDay(toValue) || new Date(fromValue) > new Date(toValue)) {
+    throw new StorePaymentError(`${label}: from date must be before to date`)
+  }
+  filter[field] = { $gte: startOfDay(fromValue), $lte: endOfDay(toValue) }
+}
 
 // Optional filters used by the Store Requests tab on Customer Payouts: only
 // real payment requests (older pickup lots have no paymentMode), lot number
@@ -428,7 +493,7 @@ const applyRequestFilters = async (filter, query) => {
     filter.paymentMode = { $exists: true }
   }
   // Lot code, store name or exact amount, over every request the user may see.
-  const search = String(query.search || '').trim()
+  const search = typeof query.search === 'string' ? query.search.trim() : ''
   if (search) {
     const pattern = { $regex: escapeRegex(search.slice(0, 50)), $options: 'i' }
     const matchedStores = await storeModel
@@ -447,16 +512,9 @@ const applyRequestFilters = async (filter, query) => {
         : []),
     ]
   }
-  if (query.fromDate || query.toDate) {
-    if (!isValidDate(query.fromDate) || !isValidDate(query.toDate)) {
-      throw new StorePaymentError('Choose both a valid from and to date')
-    }
-    if (new Date(query.fromDate) > new Date(query.toDate)) {
-      throw new StorePaymentError('From date must be before to date')
-    }
-    filter.createdAt = { $gte: startOfDay(query.fromDate), $lte: endOfDay(query.toDate) }
-  }
-  const region = String(query.region || '').trim()
+  applyDateRange(filter, 'createdAt', query.fromDate, query.toDate, 'Request date')
+  applyDateRange(filter, 'paidAt', query.paidFrom, query.paidTo, 'Paid-on date')
+  const region = typeof query.region === 'string' ? query.region.trim() : ''
   if (region) {
     const regionStores = await storeModel
       .find({ region: { $regex: `^${escapeRegex(region)}$`, $options: 'i' } })
@@ -486,8 +544,27 @@ const listStoreOptions = async (actor) => {
   }
   return storeModel
     .find({ _id: { $in: storeIds } })
-    .select('storeName region')
+    .select('storeName region companyId')
     .sort({ storeName: 1 })
+    .lean()
+}
+
+// Companies that have requests, for the Company filter. Only Super Admin and
+// Accounts User see every company, so only they get the list.
+const listCompanyOptions = async (actor) => {
+  if (!ALL_COMPANY_ROLES.has(actor.role)) {
+    return []
+  }
+  const scope = buildListScope(actor, {})
+  scope.paymentMode = { $exists: true }
+  const companyIds = (await devicesLotModel.distinct('companyId', scope)).filter(Boolean)
+  if (companyIds.length === 0) {
+    return []
+  }
+  return companyModel
+    .find({ _id: { $in: companyIds } })
+    .select('name')
+    .sort({ name: 1 })
     .lean()
 }
 
@@ -501,7 +578,8 @@ export const listStorePayments = async ({ actorId, query = {} }) => {
   const limit = Math.min(Math.max(Number(query.limit) || 25, 1), 100)
   const filter = buildListScope(actor, query)
   await applyRequestFilters(filter, query)
-  const [items, total, stores] = await Promise.all([
+  const withOptions = query.withStores === 'true'
+  const [items, total, stores, companies] = await Promise.all([
     lotPopulate(
       devicesLotModel
         .find(filter)
@@ -510,9 +588,17 @@ export const listStorePayments = async ({ actorId, query = {} }) => {
         .limit(limit),
     ).lean(),
     devicesLotModel.countDocuments(filter),
-    query.withStores === 'true' ? listStoreOptions(actor) : undefined,
+    withOptions ? listStoreOptions(actor) : undefined,
+    withOptions ? listCompanyOptions(actor) : undefined,
   ])
-  return { items, total, page, limit, ...(stores ? { stores } : {}) }
+  return {
+    items,
+    total,
+    page,
+    limit,
+    ...(stores ? { stores } : {}),
+    ...(companies ? { companies, canFilterCompany: ALL_COMPANY_ROLES.has(actor.role) } : {}),
+  }
 }
 
 export const getStorePayment = async ({ actorId, paymentId }) => {
