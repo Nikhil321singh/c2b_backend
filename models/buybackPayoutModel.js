@@ -216,6 +216,14 @@ buybackPayoutSchema.set('toObject', { transform: removeSensitiveFields })
 buybackPayoutSchema.index({ companyId: 1, status: 1, createdAt: -1 })
 buybackPayoutSchema.index({ storeId: 1, status: 1, createdAt: -1 })
 buybackPayoutSchema.index({ initiatedBy: 1, createdAt: -1 })
+// Customer Payouts filters (newest first): approval, customer link, paid by,
+// approved / rejected by, created date and paid-on date.
+buybackPayoutSchema.index({ 'approval.status': 1, createdAt: -1 })
+buybackPayoutSchema.index({ linkNotificationState: 1, createdAt: -1 })
+buybackPayoutSchema.index({ paymentClaimedBy: 1, createdAt: -1 })
+buybackPayoutSchema.index({ 'approval.decidedBy': 1, createdAt: -1 })
+buybackPayoutSchema.index({ createdAt: -1 })
+buybackPayoutSchema.index({ paidAt: -1 })
 
 const BuybackPayout = mongoose.model('buybackPayout', buybackPayoutSchema)
 

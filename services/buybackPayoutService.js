@@ -27,6 +27,7 @@ export {
   refreshPayoutStatus,
   getPayoutForUser,
   listPayoutsForUser,
+  getPayoutFilterOptions,
   applyStatusNotification,
   reconcileIncompletePayouts,
 } from './buybackPayout/operations.js'
