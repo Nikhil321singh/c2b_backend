@@ -10,6 +10,7 @@ import axios from 'axios'
 import mongoose from 'mongoose'
 import BuybackPayout, { PAYOUT_STATUS } from '../models/buybackPayoutModel.js'
 import leads from '../models/leadsModel.js'
+import devicesLot from '../models/devicesLotModel.js'
 import UsersModel from '../models/UsersModel.js'
 import companyModel from '../models/companyModel.js'
 import transporter from '../utils/transporter.js'
@@ -124,6 +125,17 @@ const wire = (payout, answer) => {
   fake(BuybackPayout, 'find', () => chain([payout]))
   fake(UsersModel, 'findById', () => chain(admin))
   fake(leads, 'findByIdAndUpdate', async () => ({}))
+  // Automatic hand-off to logistics once the status check finds SUCCESS.
+  seen.logisticsLots = []
+  fake(devicesLot, 'findOne', () => chain(null))
+  fake(devicesLot, 'create', async (doc) => {
+    const lot = { _id: oid(), ...doc }
+    seen.logisticsLots.push(lot)
+    return lot
+  })
+  fake(leads, 'updateOne', async () => ({}))
+  // Marks the payout as sent to logistics (succeeds unless already sent).
+  fake(BuybackPayout, 'findOneAndUpdate', () => chain(payout.logistics?.lotId ? null : payout))
   fake(leads, 'findById', () => chain({ emailId: 'nobody@example.com', modelId: { name: 'Test' } }))
   fake(leadsController, 'getLeadById', async (id) => ({ _id: id, name: 'Test', emailId: 'nobody@example.com', modelId: { name: 'Test' }, userId: {}, store: {} }))
   fake(companyModel, 'findById', () => chain({ showPrice: true }))
@@ -159,6 +171,21 @@ describe('Check Status (UPI) on the new HSBC host', () => {
     const seen = wire(payout, () => ({ data: PAID }))
     await refreshPayoutStatus({ payoutId: String(payout._id), actorId: String(admin._id) })
     expect(seen.paths[0]).to.equal('/upi/api/v2/meTransQuery')
+  })
+
+  it('Check Status finds "S": the payout is sent to logistics automatically', async () => {
+    const payout = unknownPayout()
+    const seen = wire(payout, () => ({ data: PAID }))
+    await refreshPayoutStatus({ payoutId: String(payout._id), actorId: String(admin._id) })
+    expect(seen.logisticsLots).to.have.length(1)
+    expect(payout.logistics.automatic).to.equal(true)
+  })
+
+  it('"no record found": NOT sent to logistics (payment not confirmed)', async () => {
+    const payout = unknownPayout()
+    const seen = wire(payout, () => ({ data: NOT_FOUND }))
+    await refreshPayoutStatus({ payoutId: String(payout._id), actorId: String(admin._id) })
+    expect(seen.logisticsLots).to.have.length(0)
   })
 
   it('apiResp is unwrapped: HSBC "S" marks the payout SUCCESS, receipt built', async () => {

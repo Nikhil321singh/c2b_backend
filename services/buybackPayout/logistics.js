@@ -81,11 +81,102 @@ const assertNotAlreadyInLot = async (payout) => {
   }
 }
 
+export const AUTO_LOGISTICS_REMARK = 'Sent to logistics automatically after the payment succeeded'
+
 /**
- * Hand a paid customer payout's device to the logistics team. Creates a
- * single-device lot marked as coming from Customer Payouts, so it appears on
- * the Logistics screen next to the manually raised lots. Idempotent: a payout
- * can be sent once; the database enforces one lot per payout.
+ * Create the single-device logistics lot for a paid payout and link it.
+ * Shared by the manual button and the automatic hand-off. The database
+ * enforces one lot per payout; a lost race removes the duplicate lot.
+ */
+const createPayoutLogisticsLot = async (payout, { performedBy, lotUserId, remarks, automatic }) => {
+  await assertNotAlreadyInLot(payout)
+  const note = String(remarks || '').trim().slice(0, REMARKS_MAX_LENGTH)
+  const now = new Date()
+  const reference = paymentReference(payout)
+  let lot
+  try {
+    lot = await devicesLot.create({
+      source: LOT_SOURCE.PAYOUT,
+      buybackPayoutId: payout._id,
+      status: PAYOUT_LOT_STATUS,
+      totalDevice: 1,
+      totalAmount: payout.amount,
+      deviceList: [payout.leadId],
+      userId: lotUserId,
+      storeId: payout.storeId,
+      companyId: payout.companyId,
+      uniqueCode: payoutLotCode(),
+      paidAt: payout.paidAt,
+      paymentReference: reference,
+      remarks: note || `Customer paid via ${reference}`,
+      history: [
+        {
+          action: automatic ? 'AUTO_SENT_FROM_CUSTOMER_PAYOUT' : 'SENT_FROM_CUSTOMER_PAYOUT',
+          fromStatus: '',
+          toStatus: PAYOUT_LOT_STATUS,
+          performedBy: performedBy || null,
+          remarks: note,
+          timestamp: now,
+        },
+      ],
+    })
+  } catch (error) {
+    if (error.code === 11000) {
+      throw new PayoutBusinessError('This payout was already sent to logistics', 409)
+    }
+    throw error
+  }
+
+  const logistics = {
+    lotId: lot._id,
+    lotCode: lot.uniqueCode,
+    assignedAt: now,
+    assignedBy: performedBy || null,
+    remarks: note,
+    automatic: Boolean(automatic),
+  }
+  const claimed = await BuybackPayout.findOneAndUpdate(
+    { _id: payout._id, 'logistics.lotId': { $exists: false } },
+    { $set: { logistics } },
+    { new: true },
+  )
+  if (!claimed) {
+    // Another request won the race; drop the duplicate lot.
+    await devicesLot.deleteOne({ _id: lot._id })
+    throw new PayoutBusinessError('This payout was already sent to logistics', 409)
+  }
+
+  try {
+    await leads.updateOne(
+      { _id: payout.leadId },
+      {
+        $push: {
+          history: {
+            action: automatic ? 'AUTO_SENT_TO_LOGISTICS' : 'SENT_TO_LOGISTICS',
+            performedBy: performedBy || null,
+            timestamp: now,
+            changes: {
+              source: LOT_SOURCE.PAYOUT,
+              lotId: lot._id,
+              lotCode: lot.uniqueCode,
+              payoutId: payout._id,
+            },
+          },
+        },
+      },
+    )
+  } catch (error) {
+    // History is informational; the hand-off itself already succeeded.
+    safeLog.error('Unable to record logistics hand-off on lead', error)
+  }
+  return logistics
+}
+
+/**
+ * Hand a paid customer payout's device to the logistics team (manual
+ * button). Creates a single-device lot marked as coming from Customer
+ * Payouts, so it appears on the Logistics screen next to the manually raised
+ * lots. Idempotent: a payout can be sent once.
  */
 export const assignPayoutToLogistics = async ({ payoutId, actorId, remarks }) => {
   if (!mongoose.isValidObjectId(payoutId)) {
@@ -103,91 +194,43 @@ export const assignPayoutToLogistics = async ({ payoutId, actorId, remarks }) =>
       409,
     )
   }
-  await assertNotAlreadyInLot(payout)
-
-  const note = String(remarks || '').trim().slice(0, REMARKS_MAX_LENGTH)
-  const now = new Date()
-  const reference = paymentReference(payout)
-  let lot
-  try {
-    lot = await devicesLot.create({
-      source: LOT_SOURCE.PAYOUT,
-      buybackPayoutId: payout._id,
-      status: PAYOUT_LOT_STATUS,
-      totalDevice: 1,
-      totalAmount: payout.amount,
-      deviceList: [payout.leadId],
-      userId: actor._id,
-      storeId: payout.storeId,
-      companyId: payout.companyId,
-      uniqueCode: payoutLotCode(),
-      paidAt: payout.paidAt,
-      paymentReference: reference,
-      remarks: note || `Customer paid via ${reference}`,
-      history: [
-        {
-          action: 'SENT_FROM_CUSTOMER_PAYOUT',
-          fromStatus: '',
-          toStatus: PAYOUT_LOT_STATUS,
-          performedBy: actor._id,
-          remarks: note,
-          timestamp: now,
-        },
-      ],
-    })
-  } catch (error) {
-    if (error.code === 11000) {
-      throw new PayoutBusinessError('This payout was already sent to logistics', 409)
-    }
-    throw error
-  }
-
-  const claimed = await BuybackPayout.findOneAndUpdate(
-    { _id: payout._id, 'logistics.lotId': { $exists: false } },
-    {
-      $set: {
-        logistics: {
-          lotId: lot._id,
-          lotCode: lot.uniqueCode,
-          assignedAt: now,
-          assignedBy: actor._id,
-          remarks: note,
-        },
-      },
-    },
-    { new: true },
-  )
-  if (!claimed) {
-    // Another request won the race; drop the duplicate lot.
-    await devicesLot.deleteOne({ _id: lot._id })
-    throw new PayoutBusinessError('This payout was already sent to logistics', 409)
-  }
-
-  try {
-    await leads.updateOne(
-      { _id: payout.leadId },
-      {
-        $push: {
-          history: {
-            action: 'SENT_TO_LOGISTICS',
-            performedBy: actor._id,
-            timestamp: now,
-            changes: {
-              source: LOT_SOURCE.PAYOUT,
-              lotId: lot._id,
-              lotCode: lot.uniqueCode,
-              payoutId: payout._id,
-            },
-          },
-        },
-      },
-    )
-  } catch (error) {
-    // History is informational; the hand-off itself already succeeded.
-    safeLog.error('Unable to record logistics hand-off on lead', error)
-  }
-
+  await createPayoutLogisticsLot(payout, {
+    performedBy: actor._id,
+    lotUserId: actor._id,
+    remarks,
+    automatic: false,
+  })
   return BuybackPayout.findById(payout._id)
     .populate('logistics.assignedBy', 'name email')
     .lean()
+}
+
+/**
+ * Send a payout's device to logistics automatically as soon as the payment
+ * succeeds. Runs inside the payment flow, so it never throws: a payout that is
+ * already sent, or a device already in a lot, is skipped; any other error is
+ * logged and retried by the background reconciliation. Returns the logistics
+ * details, or null when nothing was sent.
+ */
+export const autoSendPayoutToLogistics = async (payout) => {
+  if (!payout || payout.status !== PAYOUT_STATUS.SUCCESS || payout.logistics?.lotId) {
+    return null
+  }
+  try {
+    const logistics = await createPayoutLogisticsLot(payout, {
+      performedBy: null,
+      lotUserId: payout.initiatedBy,
+      remarks: AUTO_LOGISTICS_REMARK,
+      automatic: true,
+    })
+    payout.logistics = logistics
+    return logistics
+  } catch (error) {
+    if (error instanceof PayoutBusinessError) {
+      safeLog.info('Automatic logistics hand-off skipped', { payoutId: String(payout._id), reason: error.message })
+    } else {
+      safeLog.error('Automatic logistics hand-off failed; will retry', { payoutId: String(payout._id), error: error?.message })
+    }
+    return null
+  }
 }

@@ -15,6 +15,8 @@ import {
 import {
   PAYOUT_LOT_STATUS,
   LOT_SOURCE,
+  autoSendPayoutToLogistics,
+  AUTO_LOGISTICS_REMARK,
 } from '../services/buybackPayout/logistics.js'
 import { PAID_LOT_MATCH } from '../controller/logisticsHelpers.js'
 import logisticsController from '../controller/logisticsController.js'
@@ -644,3 +646,115 @@ async function expectRefused403(promise) {
   }
   throw new Error('Expected 403')
 }
+
+describe('Automatic hand-off to logistics after payment success', () => {
+  afterEach(restoreAll)
+
+  // ---------- Positive ----------
+  it('POSITIVE: a paid payout is sent automatically: one Customer Payout lot, ready for pickup', async () => {
+    const { payout, calls } = setup()
+    const result = await autoSendPayoutToLogistics(payout)
+    expect(calls.created).to.have.length(1)
+    const lot = calls.created[0]
+    expect(lot).to.include({ source: LOT_SOURCE.PAYOUT, status: PAYOUT_LOT_STATUS, totalDevice: 1, totalAmount: 2915 })
+    expect(lot.uniqueCode).to.match(/^LOT-PO-\d+$/)
+    expect(lot.deviceList.map(String)).to.deep.equal([String(payout.leadId)])
+    expect(String(lot.buybackPayoutId)).to.equal(String(payout._id))
+    expect(String(lot.userId)).to.equal(String(payout.initiatedBy))
+    expect(lot.history[0]).to.include({ action: 'AUTO_SENT_FROM_CUSTOMER_PAYOUT', performedBy: null, remarks: AUTO_LOGISTICS_REMARK })
+    expect(result).to.include({ automatic: true, assignedBy: null, lotCode: lot.uniqueCode })
+  })
+
+  it('POSITIVE: the payout and the lead record the automatic hand-off', async () => {
+    const { payout, calls } = setup()
+    await autoSendPayoutToLogistics(payout)
+    expect(payout.logistics).to.include({ automatic: true, remarks: AUTO_LOGISTICS_REMARK })
+    expect(calls.leadUpdates[0].update.$push.history.action).to.equal('AUTO_SENT_TO_LOGISTICS')
+  })
+
+  it('POSITIVE: works for UPI, IMPS and NEFT payouts alike', async () => {
+    for (const provider of ['HSBC_UPI', 'HSBC_IMPS', 'HSBC_NEFT']) {
+      const { payout, calls } = setup({ payout: makePayout({ provider }) })
+      await autoSendPayoutToLogistics(payout)
+      expect(calls.created, provider).to.have.length(1)
+      restoreAll()
+    }
+  })
+
+  // ---------- Negative ----------
+  for (const status of ['AWAITING_VPA', 'PENDING_APPROVAL', 'READY_FOR_PAYMENT', 'PROCESSING', 'STATUS_UNKNOWN', 'FAILED', 'REJECTED', 'EXPIRED']) {
+    it(`NEGATIVE: payout ${status} is NOT sent`, async () => {
+      const { payout, calls } = setup({ payout: makePayout({ status }) })
+      const result = await autoSendPayoutToLogistics(payout)
+      expect(result).to.equal(null)
+      expect(calls.created).to.have.length(0)
+    })
+  }
+
+  it('NEGATIVE: a payout already in logistics is NOT sent again', async () => {
+    const { payout, calls } = setup({ payout: makePayout({ logistics: { lotId: oid(), lotCode: 'LOT-PO-1' } }) })
+    expect(await autoSendPayoutToLogistics(payout)).to.equal(null)
+    expect(calls.created).to.have.length(0)
+  })
+
+  it('NEGATIVE: after an automatic hand-off, the manual button answers "already sent"', async () => {
+    const { payout } = setup()
+    await autoSendPayoutToLogistics(payout)
+    const actor = makeActor('Company Admin')
+    fake(UsersModel, 'findById', () => chain(actor))
+    await expectBusinessError(assignPayoutToLogistics({ payoutId: String(payout._id), actorId: String(actor._id) }), 409, /Already sent to logistics/)
+  })
+
+  // ---------- Edge cases ----------
+  it('EDGE: the device is already in another lot: skipped quietly, no second lot, no error', async () => {
+    const { payout, calls } = setup({ existingLot: { uniqueCode: 'LOT-1795', status: 'Out For Pickup' } })
+    expect(await autoSendPayoutToLogistics(payout)).to.equal(null)
+    expect(calls.created).to.have.length(0)
+  })
+
+  it('EDGE: a database error never breaks the payment flow (no throw; retried later)', async () => {
+    const { payout, calls } = setup({ createError: new Error('database down') })
+    expect(await autoSendPayoutToLogistics(payout)).to.equal(null)
+    expect(calls.created).to.have.length(0)
+    expect(payout.logistics).to.equal(undefined)
+  })
+
+  it('EDGE: missing payout is ignored', async () => {
+    expect(await autoSendPayoutToLogistics(null)).to.equal(null)
+  })
+
+  it('EDGE: lead history failing does not undo the hand-off', async () => {
+    const { payout, calls } = setup({ leadHistoryError: new Error('lead write failed') })
+    const result = await autoSendPayoutToLogistics(payout)
+    expect(result.automatic).to.equal(true)
+    expect(calls.created).to.have.length(1)
+  })
+
+  // ---------- Rare scenarios ----------
+  it('RARE: someone clicked the manual button at the same moment: duplicate lot removed, no error', async () => {
+    const { payout, calls } = setup({ claimWins: false })
+    expect(await autoSendPayoutToLogistics(payout)).to.equal(null)
+    expect(calls.created).to.have.length(1)
+    expect(calls.deleted).to.have.length(1)
+    expect(String(calls.deleted[0]._id)).to.equal(String(calls.created[0]._id))
+  })
+
+  it('RARE: two automatic attempts in a row (payment + status check): only one lot', async () => {
+    const { payout, calls } = setup()
+    await autoSendPayoutToLogistics(payout)
+    await autoSendPayoutToLogistics(payout)
+    expect(calls.created).to.have.length(1)
+  })
+
+  it('RARE: the 5-minute background check also retries paid payouts not yet in logistics', async () => {
+    const { reconcileIncompletePayouts } = await import('../services/buybackPayoutService.js')
+    let query
+    fake(BuybackPayout, 'find', (f) => {
+      query = f
+      return { sort: () => ({ limit: async () => [] }) }
+    })
+    await reconcileIncompletePayouts()
+    const successClause = query.$or.find((c) => c.status === PAYOUT_STATUS.SUCCESS)
+    expect(successClause.$or).to.deep.include({ 'logistics.lotId': { $exists: false } })
+  })
+})

@@ -831,6 +831,8 @@ export const reconcileIncompletePayouts = async () => {
               $in: ['NOT_SENT', 'FAILED'],
             },
           },
+          // Paid but not yet handed to logistics (automatic hand-off retry).
+          { 'logistics.lotId': { $exists: false } },
         ],
         updatedAt: { $lte: staleBefore },
       },

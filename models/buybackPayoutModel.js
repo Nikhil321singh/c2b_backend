@@ -193,6 +193,8 @@ const buybackPayoutSchema = new Schema(
       assignedAt: Date,
       assignedBy: { type: Schema.Types.ObjectId, ref: 'users' },
       remarks: String,
+      // true when sent by the system right after the payment succeeded.
+      automatic: { type: Boolean, default: false },
     },
   },
   { timestamps: true },

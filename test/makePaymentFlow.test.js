@@ -8,6 +8,7 @@ import axios from 'axios'
 import mongoose from 'mongoose'
 import BuybackPayout, { PAYOUT_STATUS } from '../models/buybackPayoutModel.js'
 import leads from '../models/leadsModel.js'
+import devicesLot from '../models/devicesLotModel.js'
 import UsersModel from '../models/UsersModel.js'
 import companyModel from '../models/companyModel.js'
 import transporter from '../utils/transporter.js'
@@ -72,7 +73,7 @@ const readyPayout = async (provider, overrides = {}) => ({
 
 // hsbc(url, body) decides HSBC's answer; returns everything that happened.
 const run = async (payout, { actor = superAdmin, hsbc, claim = 'ok', mail } = {}) => {
-  const seen = { hsbcCalls: [], pdfCalls: 0, mails: [], leadUpdates: [] }
+  const seen = { hsbcCalls: [], pdfCalls: 0, mails: [], leadUpdates: [], logisticsLots: [] }
   fake(axios, 'post', async (url, body) => {
     if (/hsbc/i.test(url)) {
       seen.hsbcCalls.push({ url, body: typeof body === 'string' ? body : JSON.stringify(body) })
@@ -94,6 +95,14 @@ const run = async (payout, { actor = superAdmin, hsbc, claim = 'ok', mail } = {}
     seen.leadUpdates.push(update)
     return {}
   })
+  // Automatic hand-off to logistics after a successful payment.
+  fake(devicesLot, 'findOne', () => chain(null))
+  fake(devicesLot, 'create', async (doc) => {
+    const lot = { _id: new mongoose.Types.ObjectId(), ...doc }
+    seen.logisticsLots.push(lot)
+    return lot
+  })
+  fake(leads, 'updateOne', async () => ({}))
   fake(leads, 'findById', () => chain({ _id: payout.leadId, name: 'Gaurav kumar', emailId: 'customer@example.com', phoneNumber: '9876543210', modelId: { name: 'iPhone 12' } }))
   fake(leadsController, 'getLeadById', async () => ({
     _id: payout.leadId,
@@ -190,6 +199,27 @@ describe('Make Payment: HSBC reply saved on the payout', () => {
     expect(payout.paymentClaimedBy).to.equal(String(superAdmin._id))
     expect(payout.attempts).to.have.length(1)
     expect(payout.attempts[0]).to.include({ outcome: 'SUCCESS', responseCode: 'ACSC', httpStatus: 200, requestReference: payout.merchantOrderNo })
+  })
+
+  it('IMPS success: sent to logistics AUTOMATICALLY (one Customer Payout lot)', async () => {
+    const payout = await readyPayout('HSBC_IMPS')
+    const seen = await run(payout, { hsbc: hsbcReply('ACSC') })
+    expect(seen.logisticsLots).to.have.length(1)
+    expect(seen.logisticsLots[0]).to.include({ source: 'PAYOUT', status: 'Out For Pickup', totalDevice: 1, totalAmount: 1250 })
+    expect(String(seen.logisticsLots[0].userId)).to.equal(String(payout.initiatedBy))
+    expect(payout.logistics).to.include({ automatic: true })
+  })
+
+  it('NEFT still processing: NOT sent to logistics', async () => {
+    const payout = await readyPayout('HSBC_NEFT')
+    const seen = await run(payout, { hsbc: hsbcReply('ACCP') })
+    expect(seen.logisticsLots).to.have.length(0)
+  })
+
+  it('IMPS declined: NOT sent to logistics', async () => {
+    const payout = await readyPayout('HSBC_IMPS')
+    const seen = await run(payout, { hsbc: hsbcReply('RJCT', 'Rejected') })
+    expect(seen.logisticsLots).to.have.length(0)
   })
 
   it('IMPS success: lead Completed, receipt PDF built, customer receipt + success emails', async () => {
