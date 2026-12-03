@@ -548,7 +548,8 @@ describe('Payout lots stay off the manual screens', () => {
     fake(devicesLot, 'countDocuments', async () => 0)
     await listStorePayments({ actorId: String(actor._id), query: {} })
     expect(filter.source).to.deep.equal({ $ne: 'PAYOUT' })
-    expect(String(filter.companyId)).to.equal(String(companyId))
+    // Accounts User sees every company, but payout lots stay excluded.
+    expect(filter).to.not.have.property('companyId')
   })
 
   it('Pickup & Cancel (active and history) never lists payout lots', async () => {
@@ -607,7 +608,7 @@ describe('User erasure keeps payout lots', () => {
   })
 })
 
-describe('Accounts User: Send to Logistics for any store of their company', () => {
+describe('Accounts User: Send to Logistics for any company and store', () => {
   afterEach(restoreAll)
 
   it('works for payouts of different stores of the same company', async () => {
@@ -621,8 +622,14 @@ describe('Accounts User: Send to Logistics for any store of their company', () =
     }
   })
 
-  it('is refused for a payout of another company', async () => {
+  it('works for a payout of another company too (access to all companies)', async () => {
     const { payout, actor, calls } = setup({ actor: makeActor('Accounts User', { companyId: oid() }) })
+    await assignPayoutToLogistics({ payoutId: String(payout._id), actorId: String(actor._id) })
+    expect(calls.created).to.have.length(1)
+  })
+
+  it('a Company Admin of another company is still refused', async () => {
+    const { payout, actor, calls } = setup({ actor: makeActor('Company Admin', { companyId: oid() }) })
     await expectRefused403(assignPayoutToLogistics({ payoutId: String(payout._id), actorId: String(actor._id) }))
     expect(calls.created).to.have.length(0)
   })

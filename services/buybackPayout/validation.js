@@ -21,6 +21,9 @@ const ADMIN_ROLES = new Set([
   ROLE_ADMIN_MANAGER,
   ROLE_ACCOUNTS_USER,
 ])
+// Roles that work on customer payouts of every company and store (no company
+// limit): Super Admin and, by business decision, Accounts User.
+const ALL_COMPANY_ROLES = new Set([ROLE_SUPER_ADMIN, ROLE_ACCOUNTS_USER])
 const APPROVER_ROLES = new Set([
   ROLE_SUPER_ADMIN,
   ROLE_COMPANY_ADMIN,
@@ -227,6 +230,7 @@ export {
   ROLE_ACCOUNTS_USER,
   ADMIN_ROLES,
   APPROVER_ROLES,
+  ALL_COMPANY_ROLES,
   UPI_VPA_PATTERN,
   SUPPORTED_HSBC_MODES,
   TOKEN_BYTES,

@@ -173,8 +173,14 @@ describe('Payout approval: approve', () => {
     expect(result.status).to.equal(PAYOUT_STATUS.READY_FOR_PAYMENT)
   })
 
-  it('Accounts User of another company cannot approve', async () => {
+  it('Accounts User of another company CAN approve (access to all companies)', async () => {
     const { payout, actor } = setup({ actor: user('Accounts User', { companyId: oid() }) })
+    const result = await approvePayout({ payoutId: String(payout._id), actorId: String(actor._id), approved: true })
+    expect(result.status).to.equal(PAYOUT_STATUS.READY_FOR_PAYMENT)
+  })
+
+  it('Company Admin of another company still cannot approve', async () => {
+    const { payout, actor } = setup({ actor: user('Company Admin', { companyId: oid() }) })
     await expectRefused(
       approvePayout({ payoutId: String(payout._id), actorId: String(actor._id), approved: true }),
       403,
@@ -365,7 +371,7 @@ describe('Lead status after a customer payout', () => {
   })
 })
 
-describe('Accounts User: every store of their company (Customer Payouts)', () => {
+describe('Accounts User: every company and every store (Customer Payouts)', () => {
   afterEach(restoreAll)
 
   const listFilterFor = async (actor) => {
@@ -388,11 +394,31 @@ describe('Accounts User: every store of their company (Customer Payouts)', () =>
     return filter
   }
 
-  it('lists payouts of all stores of the company, not only their own', async () => {
+  it('lists payouts of ALL companies and stores, like Super Admin', async () => {
     const filter = await listFilterFor(user('Accounts User'))
-    expect(String(filter.companyId)).to.equal(String(companyId))
+    expect(filter).to.not.have.property('companyId')
     expect(filter).to.not.have.property('storeId')
     expect(filter).to.not.have.property('initiatedBy')
+  })
+
+  it('same list scope as Super Admin', async () => {
+    const accounts = await listFilterFor(user('Accounts User'))
+    restoreAll()
+    const superAdmin = await listFilterFor(user('Super Admin'))
+    expect(accounts).to.deep.equal(superAdmin)
+  })
+
+  it('an Accounts User without a company also sees all payouts', async () => {
+    const filter = await listFilterFor(user('Accounts User', { companyId: undefined }))
+    expect(filter).to.not.have.property('companyId')
+  })
+
+  it('other roles stay limited to their own company', async () => {
+    for (const role of ['Company Admin', 'Admin Manager']) {
+      const filter = await listFilterFor(user(role))
+      expect(String(filter.companyId), role).to.equal(String(companyId))
+      restoreAll()
+    }
   })
 
   it('a store on the Accounts User profile does not narrow the list', async () => {
@@ -414,17 +440,14 @@ describe('Accounts User: every store of their company (Customer Payouts)', () =>
     }
   })
 
-  it('an Accounts User from another company sees and approves nothing', async () => {
-    const outsider = user('Accounts User', { companyId: oid() })
-    const filter = await listFilterFor(outsider)
-    expect(String(filter.companyId)).to.not.equal(String(companyId))
+  it('an Accounts User of another company sees and approves payouts of this company', async () => {
+    const other = user('Accounts User', { companyId: oid() })
+    const filter = await listFilterFor(other)
+    expect(filter).to.not.have.property('companyId')
     restoreAll()
-    const { payout } = setup({ actor: outsider })
-    await expectRefused(
-      approvePayout({ payoutId: String(payout._id), actorId: String(outsider._id), approved: true }),
-      403,
-      /Access denied/,
-    )
+    const { payout } = setup({ actor: other })
+    const result = await approvePayout({ payoutId: String(payout._id), actorId: String(other._id), approved: true })
+    expect(result.status).to.equal(PAYOUT_STATUS.READY_FOR_PAYMENT)
   })
 })
 
@@ -515,14 +538,147 @@ describe('Customer Payouts list: paging and search over all records', () => {
     expect(leadQuery.uniqueCode.$options).to.equal('i')
   })
 
-  it('search keeps the company scope (never shows another company)', async () => {
-    const { filter } = await runList(user('Accounts User'), { search: 'store' }, { storeRows: [{ _id: oid() }] })
+  it('search keeps a company-limited role in its company (never shows another company)', async () => {
+    const { filter } = await runList(user('Company Admin'), { search: 'store' }, { storeRows: [{ _id: oid() }] })
     expect(String(filter.companyId)).to.equal(String(companyId))
+  })
+
+  it('search for an Accounts User covers every company', async () => {
+    const { filter } = await runList(user('Accounts User'), { search: 'store' }, { storeRows: [{ _id: oid() }] })
+    expect(filter).to.not.have.property('companyId')
+    expect(filter.$or.length).to.be.greaterThan(0)
   })
 
   it('search keeps a Manager limited to assigned stores', async () => {
     const { filter } = await runList(user('Manager', { storeId }), { search: 'store' }, { storeRows: [{ _id: oid() }] })
     expect(filter.storeId.$in.map(String)).to.deep.equal([String(storeId)])
     expect(filter.$or.length).to.be.greaterThan(0)
+  })
+})
+
+describe('Accounts User all-company access: Customer Payouts scenarios', () => {
+  afterEach(restoreAll)
+
+  const otherCompany = () => oid()
+  const svc = () => import('../services/buybackPayoutService.js')
+  const listFilterFor = async (actor, query = {}) => {
+    const { listPayoutsForUser } = await svc()
+    let filter
+    const q = { populate: () => q, sort: () => q, skip: () => q, limit: () => q, lean: async () => [] }
+    fake(UsersModel, 'findById', () => chain(actor))
+    fake(BuybackPayout, 'find', (f) => {
+      filter = f
+      return q
+    })
+    fake(BuybackPayout, 'countDocuments', async () => 0)
+    await listPayoutsForUser({ actorId: String(actor._id), query })
+    return filter
+  }
+
+  // ---------- Positive ----------
+  it('POSITIVE: views a payout of another company', async () => {
+    const { getPayoutForUser } = await svc()
+    const { payout, actor } = setup({ payout: pendingPayout({ status: PAYOUT_STATUS.READY_FOR_PAYMENT }), actor: user('Accounts User', { companyId: otherCompany() }) })
+    const result = await getPayoutForUser({ payoutId: String(payout._id), actorId: String(actor._id) })
+    expect(String(result._id)).to.equal(String(payout._id))
+  })
+
+  it('POSITIVE: rejects a payout of another company (with remarks); the seller is notified', async () => {
+    const { payout, actor, calls } = setup({ actor: user('Accounts User', { companyId: otherCompany() }) })
+    const result = await approvePayout({ payoutId: String(payout._id), actorId: String(actor._id), approved: false, remarks: 'Wrong amount' })
+    expect(result.status).to.equal(PAYOUT_STATUS.REJECTED)
+    expect(calls.notifications).to.have.length(1)
+  })
+
+  it('POSITIVE: passes the access and payer checks for Make Payment on another company (stops only at status)', async () => {
+    const { payout, actor } = setup({ actor: user('Accounts User', { companyId: otherCompany() }) })
+    await expectRefused(makePayout({ payoutId: String(payout._id), actorId: String(actor._id) }), 409, /not ready for payment/)
+  })
+
+  it('POSITIVE: passes access for Send Link and Check Status on another company (stops only at the business rule)', async () => {
+    const { resendPayoutLink, refreshPayoutStatus } = await svc()
+    const { payout, actor } = setup({ payout: pendingPayout({ status: PAYOUT_STATUS.READY_FOR_PAYMENT }), actor: user('Accounts User', { companyId: otherCompany() }) })
+    await expectRefused(resendPayoutLink({ payoutId: String(payout._id), actorId: String(actor._id) }), 409, /new link can only be sent/)
+    await expectRefused(refreshPayoutStatus({ payoutId: String(payout._id), actorId: String(actor._id) }), 400, /not been initiated/)
+  })
+
+  // ---------- Negative: other roles keep their limits ----------
+  for (const role of ['Company Admin', 'Admin Manager', 'Manager', 'Sale User', 'Store Admin']) {
+    it(`NEGATIVE: ${role} of another company is refused (view, approve, pay)`, async () => {
+      const { getPayoutForUser } = await svc()
+      const { payout, actor } = setup({ actor: user(role, { companyId: otherCompany(), storeId }) })
+      const ids = { payoutId: String(payout._id), actorId: String(actor._id) }
+      await expectRefused(getPayoutForUser(ids), 403, /Access denied/)
+      await expectRefused(approvePayout({ ...ids, approved: true }), 403, /Access denied/)
+      await expectRefused(makePayout(ids), 403, /Access denied/)
+    })
+  }
+
+  it('NEGATIVE: a Sale User of the SAME company who did not make the sale still cannot pay', async () => {
+    const { payout, actor } = setup({ payout: pendingPayout({ status: PAYOUT_STATUS.READY_FOR_PAYMENT }), actor: user('Sale User') })
+    await expectRefused(makePayout({ payoutId: String(payout._id), actorId: String(actor._id) }), 403, /lead generator or an administrator/)
+  })
+
+  it('NEGATIVE: Store Admin and Technician still cannot approve, even in their own company', async () => {
+    for (const role of ['Store Admin', 'Technician']) {
+      const { payout, actor } = setup({ actor: user(role) })
+      await expectRefused(approvePayout({ payoutId: String(payout._id), actorId: String(actor._id), approved: true }), 403, /approval permission required/)
+      restoreAll()
+    }
+  })
+
+  it('NEGATIVE: a Manager of the same company still cannot approve another store', async () => {
+    const { payout, actor } = setup({ actor: user('Manager', { storeId: oid() }) })
+    await expectRefused(approvePayout({ payoutId: String(payout._id), actorId: String(actor._id), approved: true }), 403, /only for their assigned stores/)
+  })
+
+  // ---------- Edge cases ----------
+  it('EDGE: Accounts User with NO company can act on any payout', async () => {
+    const { payout, actor } = setup({ actor: user('Accounts User', { companyId: undefined }) })
+    const result = await approvePayout({ payoutId: String(payout._id), actorId: String(actor._id), approved: true })
+    expect(result.status).to.equal(PAYOUT_STATUS.READY_FOR_PAYMENT)
+  })
+
+  it('EDGE: a payout with no company is open to Accounts User but refused for a Company Admin', async () => {
+    const { getPayoutForUser } = await svc()
+    const noCompanyPayout = pendingPayout({ companyId: undefined, status: PAYOUT_STATUS.READY_FOR_PAYMENT })
+    let ctx = setup({ payout: noCompanyPayout, actor: user('Accounts User') })
+    const seen = await getPayoutForUser({ payoutId: String(ctx.payout._id), actorId: String(ctx.actor._id) })
+    expect(String(seen._id)).to.equal(String(noCompanyPayout._id))
+    restoreAll()
+    ctx = setup({ payout: noCompanyPayout, actor: user('Company Admin') })
+    await expectRefused(getPayoutForUser({ payoutId: String(ctx.payout._id), actorId: String(ctx.actor._id) }), 403, /Access denied/)
+  })
+
+  it('EDGE: the role name must match exactly ("accounts user" in lower case gets NO extra access)', async () => {
+    const filter = await listFilterFor(user('accounts user'))
+    expect(String(filter.companyId)).to.equal(String(companyId))
+    expect(String(filter.initiatedBy)).to.be.a('string')
+  })
+
+  it('EDGE: unknown user is refused (401) before any payout is read', async () => {
+    const { getPayoutForUser } = await svc()
+    fake(BuybackPayout, 'findById', () => chain(pendingPayout()))
+    fake(UsersModel, 'findById', () => chain(null))
+    await expectRefused(getPayoutForUser({ payoutId: String(oid()), actorId: String(oid()) }), 401, /User not found/)
+  })
+
+  // ---------- Rare scenarios ----------
+  it('RARE: Accounts User filters the list to a store of another company: only that store, no company limit', async () => {
+    const anotherStore = oid()
+    const filter = await listFilterFor(user('Accounts User'), { storeId: String(anotherStore) })
+    expect(String(filter.storeId)).to.equal(String(anotherStore))
+    expect(filter).to.not.have.property('companyId')
+  })
+
+  it('RARE: Accounts User status filter still works across all companies', async () => {
+    const filter = await listFilterFor(user('Accounts User'), { status: 'PENDING_APPROVAL' })
+    expect(filter.status).to.equal('PENDING_APPROVAL')
+    expect(filter).to.not.have.property('companyId')
+  })
+
+  it('RARE: two Accounts Users of different companies approve the same payout at once: only one wins', async () => {
+    const { payout, actor } = setup({ actor: user('Accounts User', { companyId: otherCompany() }), raceLost: true })
+    await expectRefused(approvePayout({ payoutId: String(payout._id), actorId: String(actor._id), approved: true }), 409)
   })
 })

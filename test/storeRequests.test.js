@@ -348,7 +348,7 @@ describe('Store Payments: only the own company of the user', () => {
     return touched
   }
 
-  for (const role of ['Accounts User', 'Company Admin', 'Store Admin', 'Manager']) {
+  for (const role of ['Company Admin', 'Store Admin', 'Manager']) {
     it(`${role} with no company is refused before any data is read (403)`, async () => {
       const actor = noCompany(role)
       const touched = wire(actor)
@@ -389,8 +389,21 @@ describe('Store Payments: only the own company of the user', () => {
     expect(filter).to.not.have.property('companyId')
   })
 
+  it('Accounts User without a company sees all companies (like Super Admin)', async () => {
+    const actor = { _id: oid(), role: 'Accounts User', status: true }
+    let filter
+    fake(UsersModel, 'findById', () => chain(actor))
+    fake(devicesLot, 'find', (f) => {
+      filter = f
+      return chain([])
+    })
+    fake(devicesLot, 'countDocuments', async () => 0)
+    await listStorePayments({ actorId: String(actor._id), query: {} })
+    expect(filter).to.not.have.property('companyId')
+  })
+
   it('a company user is limited to their own company', async () => {
-    const actor = { _id: oid(), role: 'Accounts User', companyId, status: true }
+    const actor = { _id: oid(), role: 'Company Admin', companyId, status: true }
     let filter
     fake(UsersModel, 'findById', () => chain(actor))
     fake(devicesLot, 'find', (f) => {
@@ -403,7 +416,7 @@ describe('Store Payments: only the own company of the user', () => {
   })
 
   it('a company user cannot open an old lot that has no company (403)', async () => {
-    const actor = { _id: oid(), role: 'Accounts User', companyId, status: true }
+    const actor = { _id: oid(), role: 'Company Admin', companyId, status: true }
     fake(UsersModel, 'findById', () => chain(actor))
     fake(devicesLot, 'findById', async () => ({ _id: oid(), storeId: oid() }))
     await expectRefused(
@@ -414,7 +427,7 @@ describe('Store Payments: only the own company of the user', () => {
   })
 })
 
-describe('Accounts User: every store of their company (Store Payments)', () => {
+describe('Accounts User: every company and every store (Store Payments)', () => {
   afterEach(restoreAll)
 
   const listAs = async (actor, query = {}) => {
@@ -429,10 +442,17 @@ describe('Accounts User: every store of their company (Store Payments)', () => {
     return filter
   }
 
-  it('lists requests of all stores of the company (no store limit)', async () => {
+  it('lists requests of ALL companies and stores (no company or store limit)', async () => {
     const filter = await listAs({ _id: oid(), role: 'Accounts User', companyId })
-    expect(String(filter.companyId)).to.equal(String(companyId))
+    expect(filter).to.not.have.property('companyId')
     expect(filter).to.not.have.property('storeId')
+  })
+
+  it('same list scope as Super Admin', async () => {
+    const accounts = await listAs({ _id: oid(), role: 'Accounts User', companyId })
+    restoreAll()
+    const superAdmin = await listAs({ _id: oid(), role: 'Super Admin' })
+    expect(accounts).to.deep.equal(superAdmin)
   })
 
   it('a store set on the Accounts User profile does not narrow the list', async () => {
@@ -440,11 +460,11 @@ describe('Accounts User: every store of their company (Store Payments)', () => {
     expect(filter).to.not.have.property('storeId')
   })
 
-  it('can filter to any one store of the company', async () => {
+  it('can filter to any one store, of any company', async () => {
     const anyStore = oid()
     const filter = await listAs({ _id: oid(), role: 'Accounts User', companyId }, { storeId: String(anyStore) })
     expect(String(filter.storeId)).to.equal(String(anyStore))
-    expect(String(filter.companyId)).to.equal(String(companyId))
+    expect(filter).to.not.have.property('companyId')
   })
 
   it('compared with a Store Admin, who is limited to their own store', async () => {
@@ -489,8 +509,21 @@ describe('Accounts User: every store of their company (Store Payments)', () => {
     }
   })
 
-  it('cannot open a request of another company', async () => {
+  it('can open a request of another company', async () => {
     const actor = { _id: oid(), role: 'Accounts User', companyId, status: true }
+    fake(UsersModel, 'findById', () => chain(actor))
+    const lot = { _id: oid(), companyId: oid(), storeId: oid(), history: [], viewLog: [], save: async () => lot }
+    fake(devicesLot, 'findById', () => Object.assign(Promise.resolve(lot), chain(lot)))
+    await getStorePayment({ actorId: String(actor._id), paymentId: String(lot._id) }).catch((error) => {
+      if (error instanceof StorePaymentError) {
+        throw error
+      }
+    })
+    expect(lot.viewLog).to.have.length(1)
+  })
+
+  it('a Company Admin still cannot open a request of another company', async () => {
+    const actor = { _id: oid(), role: 'Company Admin', companyId, status: true }
     fake(UsersModel, 'findById', () => chain(actor))
     fake(devicesLot, 'findById', async () => ({ _id: oid(), companyId: oid(), storeId: oid() }))
     await expectRefused(
@@ -498,5 +531,167 @@ describe('Accounts User: every store of their company (Store Payments)', () => {
       403,
       /another company/,
     )
+  })
+
+  it('Mark Paid stays limited to Company Accounts mode (Manager Funds is the Manager’s)', async () => {
+    const actor = { _id: oid(), role: 'Accounts User', companyId, status: true }
+    fake(UsersModel, 'findById', () => chain(actor))
+    const lot = { _id: oid(), companyId: oid(), storeId: oid(), paymentMode: 'MANAGER_FUNDS', paymentStatus: 'PAYMENT_REQUESTED', history: [], viewLog: [], save: async () => lot }
+    fake(devicesLot, 'findById', () => Object.assign(Promise.resolve(lot), chain(lot)))
+    await expectRefused(
+      markStorePaymentPaid({ actorId: String(actor._id), paymentId: String(lot._id) }),
+      403,
+      /Only the assigned Manager/,
+    )
+  })
+})
+
+describe('Accounts User all-company access: Store Payments scenarios', () => {
+  afterEach(restoreAll)
+
+  const accounts = (overrides = {}) => ({ _id: oid(), role: 'Accounts User', companyId, status: true, ...overrides })
+  const lotOf = (overrides = {}) => {
+    const lot = { _id: oid(), companyId: oid(), storeId: oid(), paymentMode: 'COMPANY_ACCOUNTS', paymentStatus: 'PAYMENT_REQUESTED', history: [], viewLog: [], save: async () => lot, ...overrides }
+    return lot
+  }
+  const wire = (actor, lot) => {
+    fake(UsersModel, 'findById', () => chain(actor))
+    fake(devicesLot, 'findById', () => Object.assign(Promise.resolve(lot), chain(lot)))
+  }
+  const ids = (actor, lot) => ({ actorId: String(actor._id), paymentId: String(lot._id) })
+
+  // ---------- Positive ----------
+  it('POSITIVE: flags a request of another company (passes access; stops only at the status rule)', async () => {
+    const actor = accounts()
+    const lot = lotOf({ paymentStatus: 'PAYMENT_DONE' })
+    wire(actor, lot)
+    await expectRefused(flagStorePayment({ ...ids(actor, lot), reason: 'Check amount' }), 409, /Only a requested payment can be flagged/)
+  })
+
+  it('POSITIVE: unflags a request of another company (passes access; stops only at the status rule)', async () => {
+    const actor = accounts()
+    const lot = lotOf()
+    wire(actor, lot)
+    await expectRefused(unflagStorePayment(ids(actor, lot)), 409, /Only a flagged payment can be resumed/)
+  })
+
+  it('POSITIVE: Mark Paid on another company (Company Accounts mode) passes access and payer checks', async () => {
+    const actor = accounts()
+    const lot = lotOf()
+    wire(actor, lot)
+    fake(devicesLot, 'updateOne', async () => ({ modifiedCount: 0 }))
+    await expectRefused(markStorePaymentPaid(ids(actor, lot)), 409, /already being processed/)
+  })
+
+  it('POSITIVE: the store filter dropdown lists stores of all companies', async () => {
+    let scope
+    fake(UsersModel, 'findById', () => chain(accounts()))
+    fake(devicesLot, 'find', () => chain([]))
+    fake(devicesLot, 'countDocuments', async () => 0)
+    fake(devicesLot, 'distinct', async (field, f) => {
+      scope = f
+      return []
+    })
+    fake(storeModel, 'find', () => chain([]))
+    await listStorePayments({ actorId: String(oid()), query: { withStores: 'true' } })
+    expect(scope).to.not.have.property('companyId')
+  })
+
+  // ---------- Negative ----------
+  it('NEGATIVE: Company Admin of another company is refused for view, flag, unflag and Mark Paid', async () => {
+    const actor = { _id: oid(), role: 'Company Admin', companyId, status: true }
+    const lot = lotOf()
+    wire(actor, lot)
+    await expectRefused(getStorePayment(ids(actor, lot)), 403, /another company/)
+    await expectRefused(flagStorePayment({ ...ids(actor, lot), reason: 'x' }), 403, /another company/)
+    await expectRefused(unflagStorePayment(ids(actor, lot)), 403, /another company/)
+    await expectRefused(markStorePaymentPaid(ids(actor, lot)), 403, /another company/)
+  })
+
+  it('NEGATIVE: Store Admin is still limited to their own store', async () => {
+    const actor = { _id: oid(), role: 'Store Admin', companyId, storeId: oid(), status: true }
+    const lot = lotOf({ companyId })
+    wire(actor, lot)
+    await expectRefused(getStorePayment(ids(actor, lot)), 403, /Cannot access this store payment/)
+  })
+
+  it('NEGATIVE: Accounts User still cannot raise a payment request', async () => {
+    const leadsModel = (await import('../models/leadsModel.js')).default
+    const storeId = oid()
+    fake(UsersModel, 'findById', () => chain(accounts()))
+    fake(leadsModel, 'find', () => chain([{ _id: oid(), status: 'Pending', storeId, companyId, uniqueCode: 'GRUNITEST1' }]))
+    fake(storeModel, 'findById', () => chain({ _id: storeId, companyId: { _id: companyId, storePaymentSettings: { mode: 'COMPANY_ACCOUNTS' } } }))
+    await expectRefused(createStorePaymentRequest({ actorId: String(oid()), leadIds: [String(oid())] }), 403, /cannot raise a store payment request/)
+  })
+
+  it('NEGATIVE: a flag still needs a reason', async () => {
+    const actor = accounts()
+    const lot = lotOf()
+    wire(actor, lot)
+    await expectRefused(flagStorePayment({ ...ids(actor, lot), reason: '  ' }), 400, /flag reason is required/)
+  })
+
+  // ---------- Edge cases ----------
+  it('EDGE: Accounts User with NO company can open and act on any request', async () => {
+    const actor = accounts({ companyId: undefined })
+    const lot = lotOf({ paymentStatus: 'PAYMENT_DONE' })
+    wire(actor, lot)
+    await getStorePayment(ids(actor, lot)).catch((error) => {
+      if (error instanceof StorePaymentError) {
+        throw error
+      }
+    })
+    expect(lot.viewLog).to.have.length(1)
+    await expectRefused(flagStorePayment({ ...ids(actor, lot), reason: 'x' }), 409, /Only a requested payment/)
+  })
+
+  it('EDGE: an old request with no company is visible to Accounts User', async () => {
+    const actor = accounts()
+    const lot = lotOf({ companyId: undefined })
+    wire(actor, lot)
+    await getStorePayment(ids(actor, lot)).catch((error) => {
+      if (error instanceof StorePaymentError) {
+        throw error
+      }
+    })
+    expect(lot.viewLog).to.have.length(1)
+  })
+
+  it('EDGE: a deactivated Accounts User is refused (403)', async () => {
+    const actor = accounts({ status: false })
+    const lot = lotOf()
+    wire(actor, lot)
+    await expectRefused(getStorePayment(ids(actor, lot)), 403, /User account is unavailable/)
+  })
+
+  it('EDGE: the role name must match exactly ("accounts user" with no company is refused)', async () => {
+    const actor = { _id: oid(), role: 'accounts user', status: true }
+    const lot = lotOf()
+    wire(actor, lot)
+    await expectRefused(getStorePayment(ids(actor, lot)), 403, /not linked to a company/)
+  })
+
+  // ---------- Rare scenarios ----------
+  it('RARE: Mark Paid on a FLAGGED request of another company asks to resolve the flag first', async () => {
+    const actor = accounts()
+    const lot = lotOf({ paymentStatus: 'FLAGGED' })
+    wire(actor, lot)
+    await expectRefused(markStorePaymentPaid(ids(actor, lot)), 409, /Resolve the flag/)
+  })
+
+  it('RARE: region filter for an Accounts User uses stores of every company in that region', async () => {
+    const a = oid()
+    const b = oid()
+    let filter
+    fake(UsersModel, 'findById', () => chain(accounts()))
+    fake(devicesLot, 'find', (f) => {
+      filter = f
+      return chain([])
+    })
+    fake(devicesLot, 'countDocuments', async () => 0)
+    fake(storeModel, 'find', () => chain([{ _id: a }, { _id: b }]))
+    await listStorePayments({ actorId: String(oid()), query: { region: 'South' } })
+    expect(filter).to.not.have.property('companyId')
+    expect(filter.storeId.$in.map(String)).to.deep.equal([String(a), String(b)])
   })
 })

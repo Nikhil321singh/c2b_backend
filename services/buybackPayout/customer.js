@@ -59,9 +59,10 @@ const notifyPayoutApprovers = async (payout) => {
   const approvers = await UsersModel.find({
     status: true,
     $or: [
-      { role: ROLE_SUPER_ADMIN },
+      // Super Admin and Accounts User approve payouts of every company.
+      { role: { $in: [ROLE_SUPER_ADMIN, ROLE_ACCOUNTS_USER] } },
       {
-        role: { $in: [ROLE_COMPANY_ADMIN, ROLE_ACCOUNTS_USER] },
+        role: ROLE_COMPANY_ADMIN,
         companyId: payout.companyId,
       },
       {

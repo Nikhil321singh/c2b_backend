@@ -39,7 +39,7 @@ import {
   isNeftPayout,
   isBankTransferPayout,
   ADMIN_ROLES,
-  ROLE_SUPER_ADMIN,
+  ALL_COMPANY_ROLES,
   ROLE_MANAGER,
   validateApprovalDecision,
 } from './validation.js'
@@ -274,7 +274,8 @@ const enquireBankTransferStatus = async (payout, actorId) => {
 
 const buildPayoutListFilter = (actor, query, actorId) => {
   const filter = {}
-  if (actor.role !== ROLE_SUPER_ADMIN) {
+  // Super Admin and Accounts User see every company's payouts.
+  if (!ALL_COMPANY_ROLES.has(actor.role)) {
     filter.companyId = actor.companyId
   }
   if (actor.role === ROLE_MANAGER) {

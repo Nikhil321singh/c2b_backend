@@ -39,6 +39,10 @@ export const LEAD_COMPLETED_STATUS = 'Completed'
 
 const CLAIM_STATUS = 'PROCESSING'
 
+// Roles that work on store payments of every company and store (no company
+// limit): Super Admin and, by business decision, Accounts User.
+const ALL_COMPANY_ROLES = new Set([ROLES.SUPER_ADMIN, ROLES.ACCOUNTS_USER])
+
 const REQUEST_ROLES = new Set([
   ROLES.SUPER_ADMIN,
   ROLES.COMPANY_ADMIN,
@@ -79,9 +83,10 @@ const loadActor = async (actorId) => {
     throw new StorePaymentError('User account is unavailable', 403)
   }
   // Store payments are company data. A user without a company (other than
-  // Super Admin) is refused outright; otherwise an empty company would match
-  // every lot that has no company either (older pickup lots).
-  if (actor.role !== ROLES.SUPER_ADMIN && !actor.companyId) {
+  // Super Admin and Accounts User, who see every company) is refused
+  // outright; otherwise an empty company would match every lot that has no
+  // company either (older pickup lots).
+  if (!ALL_COMPANY_ROLES.has(actor.role) && !actor.companyId) {
     throw new StorePaymentError('Your account is not linked to a company', 403)
   }
   return actor
@@ -112,7 +117,7 @@ const assertRequestScope = (actor, leadStoreId, leadCompanyId) => {
 }
 
 const assertQueueScope = (actor, lot) => {
-  if (actor.role === ROLES.SUPER_ADMIN) {
+  if (ALL_COMPANY_ROLES.has(actor.role)) {
     return
   }
   if (toId(actor.companyId) !== toId(lot.companyId)) {
@@ -374,7 +379,8 @@ const buildListScope = (actor, query) => {
   // Lots handed to logistics from Customer Payouts are already settled with
   // the customer; they are not store payment requests.
   const filter = { source: { $ne: 'PAYOUT' } }
-  if (actor.role !== ROLES.SUPER_ADMIN) {
+  // Super Admin and Accounts User see every company's store payments.
+  if (!ALL_COMPANY_ROLES.has(actor.role)) {
     filter.companyId = actor.companyId
   }
   if ([ROLES.STORE_ADMIN, ROLES.MANAGER, 'Admin'].includes(actor.role)) {
