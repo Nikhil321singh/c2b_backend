@@ -57,6 +57,7 @@ import {
 } from './processing.js'
 import { expireAwaitingPayoutIfNeeded } from './customer.js'
 import { loadActor, assertPayoutAccess } from './access.js'
+import { attachPayoutLogisticsStatus } from '../logisticsStatusLookup.js'
 
 const PAYOUT_NOT_FOUND_MESSAGE = 'Payout not found'
 
@@ -881,6 +882,7 @@ export const listPayoutsForUser = async ({ actorId, query = {} }) => {
       .lean(),
     BuybackPayout.countDocuments(filter),
   ])
+  await attachPayoutLogisticsStatus(items)
   return { items, total, page, limit }
 }
 

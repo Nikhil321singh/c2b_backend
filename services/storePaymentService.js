@@ -4,6 +4,7 @@ import leadsModel from '../models/leadsModel.js'
 import usersModel from '../models/UsersModel.js'
 import storeModel from '../models/storeModel.js'
 import companyModel from '../models/companyModel.js'
+import { attachLotLogisticsStatus } from './logisticsStatusLookup.js'
 import transporter from '../utils/transporter.js'
 import { ROLES } from '../middlewares/rbac.js'
 import { safeLog } from '../utils/piiMasking.js'
@@ -591,6 +592,7 @@ export const listStorePayments = async ({ actorId, query = {} }) => {
     withOptions ? listStoreOptions(actor) : undefined,
     withOptions ? listCompanyOptions(actor) : undefined,
   ])
+  await attachLotLogisticsStatus(items)
   return {
     items,
     total,
