@@ -2,13 +2,21 @@ import UsersModel from '../models/UsersModel.js'
 import storeModel from '../models/storeModel.js'
 import { ROLES } from './rbac.js'
 import { safeLog } from '../utils/piiMasking.js'
+import { canAccessCompany, companyIdsOf, isSubAdmin } from '../utils/companyAccess.js'
 
 // Helper to check cross-company access
 const checkCrossCompanyAccess = (user, targetCompanyId) => {
-  if (!targetCompanyId || !user.companyId) {
+  if (!targetCompanyId) {
     return true
   }
   if (user.role === ROLES.SUPER_ADMIN) {
+    return true
+  }
+  // Sub Admin: only the assigned companies (never "any" if none assigned).
+  if (isSubAdmin(user)) {
+    return canAccessCompany(user, targetCompanyId)
+  }
+  if (!user.companyId) {
     return true
   }
   return targetCompanyId.toString() === user.companyId.toString()
@@ -16,7 +24,8 @@ const checkCrossCompanyAccess = (user, targetCompanyId) => {
 
 // Helper to apply company filter for non-super-admins
 const applyCompanyFilter = async (req, user) => {
-  if (user.role === ROLES.SUPER_ADMIN) {
+  // Super Admin: no filter. Sub Admin: see applySubAdminScope.
+  if (user.role === ROLES.SUPER_ADMIN || isSubAdmin(user)) {
     return
   }
 
@@ -31,6 +40,20 @@ const applyCompanyFilter = async (req, user) => {
   } else {
     req.query.companyId = user.companyId.toString()
   }
+}
+
+// Sub Admin: the companies this request covers (the picked one, already
+// checked, or every assigned company) and their stores. Controllers read
+// req.subAdminCompanyIds / req.companyStoreIds like for Company Admin.
+const applySubAdminScope = async (req, user) => {
+  const picked = typeof req.query.companyId === 'string' ? req.query.companyId : ''
+  const companyIds = picked ? [picked] : companyIdsOf(user)
+  req.subAdminCompanyIds = companyIds
+  const companyStores = await storeModel
+    .find({ companyId: { $in: companyIds } })
+    .select('_id')
+    .lean()
+  req.companyStoreIds = companyStores.map((store) => store._id)
 }
 
 /**
@@ -48,11 +71,17 @@ const companyScopingMiddleware = async (req, res, next) => {
     }
 
     const user = await UsersModel.findById(userId)
-      .select('companyId role assignedStores')
+      .select('companyId role assignedStores assignedCompanies')
       .lean()
 
     if (!user) {
       return res.status(404).json({ message: 'User not found' })
+    }
+
+    if (isSubAdmin(user) && companyIdsOf(user).length === 0) {
+      return res
+        .status(403)
+        .json({ message: 'No company is assigned to this Sub Admin' })
     }
 
     if (!user.companyId && user.role !== ROLES.SUPER_ADMIN) {
@@ -63,6 +92,7 @@ const companyScopingMiddleware = async (req, res, next) => {
 
     req.userCompanyId = user.companyId
     req.userRole = user.role
+    req.scopeUser = user
     req.assignedStores = user.assignedStores || []
 
     // Check body companyId
@@ -81,6 +111,10 @@ const companyScopingMiddleware = async (req, res, next) => {
       }
     } else {
       await applyCompanyFilter(req, user)
+    }
+
+    if (isSubAdmin(user)) {
+      await applySubAdminScope(req, user)
     }
 
     return next()
@@ -105,6 +139,19 @@ const storeAccessMiddleware = async (req, res, next) => {
 
     // Admins and SuperAdmins can access all stores in their company
     if (userRole === ROLES.SUPER_ADMIN) {
+      return next()
+    }
+
+    // Sub Admin: any store of an assigned company.
+    if (userRole === ROLES.SUB_ADMIN) {
+      if (requestedStoreId && /^[a-f\d]{24}$/i.test(String(requestedStoreId))) {
+        const store = await storeModel.findById(requestedStoreId).select('companyId').lean()
+        if (store && !canAccessCompany(req.scopeUser, store.companyId)) {
+          return res.status(403).json({
+            message: 'Forbidden: You do not have access to this store',
+          })
+        }
+      }
       return next()
     }
 

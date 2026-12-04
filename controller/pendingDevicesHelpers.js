@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import { isSubAdmin } from '../utils/companyAccess.js'
 import { safeLog } from '../utils/piiMasking.js'
 
 /**
@@ -14,6 +15,25 @@ export function buildStoreFilter(user, req) {
     const qregion = req.query.region?.trim()
     const qstoreName = req.query.storeName?.trim()
 
+    if (qregion) {
+      filters['storeData.region'] = qregion
+    }
+    if (qstoreName) {
+      filters['storeData.storeName'] = qstoreName
+    }
+    return filters
+  }
+
+  // Sub Admin - stores of the assigned companies, plus the optional
+  // region / store filters Super Admin has.
+  if (isSubAdmin(user)) {
+    const filters = {
+      'storeData._id': {
+        $in: (req.companyStoreIds || []).map((id) => new mongoose.Types.ObjectId(id)),
+      },
+    }
+    const qregion = req.query.region?.trim()
+    const qstoreName = req.query.storeName?.trim()
     if (qregion) {
       filters['storeData.region'] = qregion
     }

@@ -20,6 +20,7 @@ const ERR_NOT_FOUND = 'DevicesLot not found'
 const ERR_INVALID_ID = 'Invalid devicesLot ID'
 const DEFAULT_USER_ROLE = 'Admin'
 const SUPER_ADMIN_ROLE = 'Super Admin'
+const SUB_ADMIN_ROLE = 'Sub Admin'
 
 const PICK_DELIVERED = 'Pickup Complete'
 const DELIVERY_AT_WAREHOUSE = 'Delivered At Warehouse'
@@ -242,6 +243,15 @@ const applyStoreFilterToPipeline = (
   } else {
     pipeline.push({ $match: { 'storeData._id': storeMatch } })
   }
+  // Sub Admin also gets Super Admin's region / store filters.
+  if (user.role === SUB_ADMIN_ROLE) {
+    if (query.region) {
+      pipeline.push({ $match: { 'storeData.region': query.region } })
+    }
+    if (query.storeName) {
+      pipeline.push({ $match: { 'storeData.storeName': query.storeName } })
+    }
+  }
   return true
 }
 
@@ -440,6 +450,11 @@ const buildSearchMatch = (search) => {
  * Get store match criteria based on user role (extracted common logic)
  */
 const getStoreMatchCriteria = (user, companyStoreIds = null) => {
+  // Sub Admin - stores of the assigned companies (empty list matches nothing)
+  if (user.role === SUB_ADMIN_ROLE) {
+    return (companyStoreIds || []).map((id) => new mongoose.Types.ObjectId(id))
+  }
+
   // Company Admin - filter by all stores in their company
   if (
     user.role === 'Company Admin' &&
@@ -537,8 +552,9 @@ const buildTechnicianPipeline = (
     { $unwind: '$store' },
   )
 
-  // Filter by technician role only if not Super Admin
-  if (!isSuperAdmin) {
+  // Filter by technician role only if not Super Admin (Sub Admin sees what
+  // Super Admin sees, inside the assigned companies)
+  if (!isSuperAdmin && loggedInUser.role !== SUB_ADMIN_ROLE) {
     pipeline.push({
       $match: {
         'user.role': 'Technician',

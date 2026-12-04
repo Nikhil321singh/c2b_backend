@@ -3,6 +3,7 @@ import { safeLog } from '../utils/piiMasking.js'
 import UsersModel from '../models/UsersModel.js'
 import outstandingLot from '../models/outstandingLotModel.js'
 import mongoose from 'mongoose'
+import { companyFilterValue, isSubAdmin } from '../utils/companyAccess.js'
 import pickupDevicesController from './pickupDevicesController.js'
 
 const ReqFor = 'Request Forwarded'
@@ -48,7 +49,12 @@ const LotsPipe = [
 const applyStoreFilters = (pipeline, user, query) => {
   const isSuperAdmin = user.role === 'Super Admin'
 
-  if (isSuperAdmin) {
+  // Sub Admin: Super Admin's view, limited to the assigned companies.
+  if (isSubAdmin(user)) {
+    pipeline.push({ $match: { 'storeData.companyId': companyFilterValue(user) } })
+  }
+
+  if (isSuperAdmin || isSubAdmin(user)) {
     const { region, storeName, qregion, qstoreName } = query
     const regionFilter = region || qregion
     const storeFilter = storeName || qstoreName
@@ -72,7 +78,9 @@ const applyStoreFilters = (pipeline, user, query) => {
 
 const allLots = async (req, res) => {
   try {
-    const user = await UsersModel.findById(req.userId).select('role storeId')
+    const user = await UsersModel.findById(req.userId).select(
+      'role storeId companyId assignedCompanies',
+    )
     if (!user) {
       return res.status(403).json({ msg: 'Forbidden' })
     }
@@ -102,7 +110,9 @@ const allLots = async (req, res) => {
 
 const searchLots = async (req, res) => {
   try {
-    const user = await UsersModel.findById(req.userId).select('role storeId')
+    const user = await UsersModel.findById(req.userId).select(
+      'role storeId companyId assignedCompanies',
+    )
     if (!user) {
       return res.status(403).json({ msg: 'Forbidden' })
     }

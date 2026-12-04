@@ -6,6 +6,7 @@ import otpGenerator from 'otp-generator'
 import transporter from '../utils/mailTransporter.js'
 import { safeLog } from '../utils/piiMasking.js'
 import { auditLog } from '../middlewares/logSanitization.js'
+import { canAccessCompany, isSubAdmin } from '../utils/companyAccess.js'
 
 const JWT_SECERET = process.env.JWT_SECERET
 const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || process.env.JWT_SECERET + '_refresh'
@@ -98,6 +99,7 @@ const login = async (req, res) => {
       .findOne({ email })
       .populate('storeId', 'storeName region')
       .populate('companyId', 'name')
+      .populate('assignedCompanies', 'name')
       .populate('createdBy', 'name')
       .lean()
 
@@ -166,6 +168,14 @@ const login = async (req, res) => {
       website: user.website,
       profileImage: user.profileImage,
       phoneNumber: user.phoneNumber,
+      // Sub Admin: the companies Super Admin assigned ({ _id, name }).
+      ...(user.role === 'Sub Admin'
+        ? {
+            assignedCompanies: (user.assignedCompanies || [])
+              .filter(Boolean)
+              .map((item) => ({ _id: item._id, name: item.name })),
+          }
+        : {}),
     }
 
     // Audit log for successful login
@@ -220,12 +230,27 @@ const updateUserStatus = async (req, res, next) => {
     // Only Super Admin enables / disables an Accounts User (they see every
     // company's payouts and store payments).
     const [actor, target] = await Promise.all([
-      users.findById(req.userId).select('role'),
-      users.findById(req.body.id).select('role'),
+      users.findById(req.userId).select('role companyId assignedCompanies'),
+      users.findById(req.body.id).select('role companyId'),
     ])
     if (target?.role === 'Accounts User' && actor?.role !== 'Super Admin') {
       return res.status(403).json({
         message: 'Only Super Admin can create, change or assign the Accounts User role',
+      })
+    }
+    // Super Admin and Sub Admin accounts are managed by Super Admin only.
+    if (
+      ['Super Admin', 'Sub Admin'].includes(target?.role) &&
+      actor?.role !== 'Super Admin'
+    ) {
+      return res.status(403).json({
+        message: 'Only Super Admin can create, change or assign the Sub Admin role',
+      })
+    }
+    // Sub Admin: users of the assigned companies only.
+    if (isSubAdmin(actor) && !canAccessCompany(actor, target?.companyId)) {
+      return res.status(403).json({
+        message: 'You can only manage users of the companies assigned to you',
       })
     }
     await users.findByIdAndUpdate(

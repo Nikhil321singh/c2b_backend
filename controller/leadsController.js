@@ -1,4 +1,10 @@
 import mongoose from 'mongoose'
+import {
+  canAccessCompany,
+  companyFilterValue,
+  companyIdsOf,
+  isSubAdmin,
+} from '../utils/companyAccess.js'
 import leads from '../models/leadsModel.js'
 import { CORE2 } from '../const.js'
 import condtionCodesWatch from '../models/conditionCodesWatchModel.js'
@@ -50,7 +56,7 @@ const handleForbidden = (res, message = 'Forbidden: User not found.') => {
 // Helper to get and validate logged-in user
 const getLoggedInUser = (userId) => {
   return UsersModel.findById(userId).select(
-    'role storeId companyId assignedStores',
+    'role storeId companyId assignedStores assignedCompanies',
   )
 }
 
@@ -245,6 +251,25 @@ const applyStoreScoping = (loggedInUser, isSuperAdmin) => {
 
 // Helper to validate and apply company scoping
 const applyCompanyScoping = (companyId, loggedInUser, isSuperAdmin) => {
+  // Sub Admin: one of the assigned companies, or all of them.
+  if (isSubAdmin(loggedInUser)) {
+    if (!companyId) {
+      return { companyAdminCompanyId: companyIdsOf(loggedInUser) }
+    }
+    if (!mongoose.Types.ObjectId.isValid(companyId)) {
+      return { error: { status: 400, message: 'Invalid companyId format' } }
+    }
+    if (!canAccessCompany(loggedInUser, companyId)) {
+      return {
+        error: {
+          status: 403,
+          message: 'Forbidden: Cannot access prospects from another company',
+        },
+      }
+    }
+    return { companyAdminCompanyId: companyId }
+  }
+
   if (!companyId && !isSuperAdmin && loggedInUser.companyId) {
     // Auto-apply company filter for non-Super Admins
     return { companyAdminCompanyId: loggedInUser.companyId.toString() }
@@ -371,15 +396,15 @@ const buildAggregationPipeline = async (config) => {
   })
 
   if (companyAdminCompanyId) {
+    // One company (string) or a Sub Admin's assigned companies (array).
+    const companyIds = [].concat(companyAdminCompanyId).map(
+      (companyId) => new mongoose.Types.ObjectId(companyId),
+    )
     pipeline.push({
       $match: {
         $or: [
-          { companyId: new mongoose.Types.ObjectId(companyAdminCompanyId) },
-          {
-            'userId.companyId': new mongoose.Types.ObjectId(
-              companyAdminCompanyId,
-            ),
-          },
+          { companyId: { $in: companyIds } },
+          { 'userId.companyId': { $in: companyIds } },
         ],
       },
     })
@@ -840,6 +865,18 @@ const applyStoreAndCompanyScopingToLifecycle = (
   loggedInUser,
   store,
 ) => {
+  // Sub Admin: always limited to the assigned companies (checked first, so a
+  // store from another company cannot widen it).
+  if (isSubAdmin(loggedInUser)) {
+    pipeline.push({
+      $match: { 'user.companyId': companyFilterValue(loggedInUser) },
+    })
+    if (store) {
+      pipeline.push(...buildStoreFilter(store, LIFECYCLE_STORE_FIELD))
+    }
+    return
+  }
+
   if (!isSuperAdmin && !isCompanyAdmin && store) {
     pipeline.push(...buildStoreFilter(store, LIFECYCLE_STORE_FIELD))
     return

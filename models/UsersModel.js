@@ -44,6 +44,15 @@ const UsersSchema = new Schema(
         ref: 'store',
       },
     ],
+    // Sub Admin only: the companies Super Admin gave them. They see and act
+    // on these companies only. companyId holds the first one, so code that
+    // expects a single company keeps working.
+    assignedCompanies: [
+      {
+        type: mongoose.Types.ObjectId,
+        ref: 'company',
+      },
+    ],
     createdBy: {
       type: mongoose.Types.ObjectId,
       ref: 'users',
@@ -59,6 +68,7 @@ const UsersSchema = new Schema(
 UsersSchema.index({ email: 1 }, { unique: true })
 UsersSchema.index({ role: 1, companyId: 1 })
 UsersSchema.index({ storeId: 1 })
+UsersSchema.index({ role: 1, assignedCompanies: 1 })
 
 UsersSchema.methods.isBuilderAdmin = async function () {
   return this.role === SELLER

@@ -2,6 +2,7 @@ import QuoteLogModel from '../models/QuoteLogModel.js'
 import { safeLog } from '../utils/piiMasking.js'
 import UsersModel from '../models/UsersModel.js'
 import mongoose from 'mongoose'
+import { canAccessCompany, isSubAdmin } from '../utils/companyAccess.js'
 import { Parser } from 'json2csv'
 
 const QUOTE_TYPES = {
@@ -151,6 +152,18 @@ const buildStoreIdFilter = (authenticatedUser, req, storeId, isSuperAdmin) => {
     return storeId ? new mongoose.Types.ObjectId(storeId) : null
   }
 
+  // Sub Admin: the stores of the assigned companies; a picked store only if
+  // it belongs to one of them.
+  if (isSubAdmin(authenticatedUser)) {
+    const allowed = (req.companyStoreIds || []).map((id) => String(id))
+    if (storeId) {
+      return allowed.includes(String(storeId))
+        ? new mongoose.Types.ObjectId(storeId)
+        : { $in: [] }
+    }
+    return { $in: allowed.map((id) => new mongoose.Types.ObjectId(id)) }
+  }
+
   const isCompanyAdmin = authenticatedUser.role === ROLES.COMPANY_ADMIN
   const isAdminManager = authenticatedUser.role === ROLES.ADMIN_MANAGER
   const hasAssignedStores = authenticatedUser.assignedStores?.length > 0
@@ -180,7 +193,7 @@ const buildMatchStage = async (req) => {
   }
 
   const authenticatedUser = await UsersModel.findById(req.userId).select(
-    'role storeId companyId assignedStores'
+    'role storeId companyId assignedStores assignedCompanies'
   )
   if (!authenticatedUser) {
     throw new Error(ERROR_MESSAGES.AUTH_USER_NOT_FOUND)
@@ -358,6 +371,10 @@ const canAccessUserLogs = (authenticatedUser, targetUser) => {
     return true
   }
 
+  if (isSubAdmin(authenticatedUser)) {
+    return Boolean(targetUser.companyId) && canAccessCompany(authenticatedUser, targetUser.companyId)
+  }
+
   if (authenticatedUser.role === ROLES.COMPANY_ADMIN) {
     return authenticatedUser.companyId && targetUser.companyId &&
            authenticatedUser.companyId.equals(targetUser.companyId)
@@ -383,7 +400,7 @@ const getUserActivityLog = async (req, res) => {
     }
 
     const authenticatedUser = await UsersModel.findById(req.userId).select(
-      'role storeId companyId assignedStores'
+      'role storeId companyId assignedStores assignedCompanies'
     )
     if (!authenticatedUser) {
       return res

@@ -7,6 +7,13 @@ import storeModel from '../models/storeModel.js'
 import { parseFile } from '../utils/fileParsingUtils.js'
 import { processRows } from './bulkUserUploadHelpers.js'
 import { safeLog } from '../utils/piiMasking.js'
+import {
+  SUPER_ADMIN_MANAGED_ROLES,
+  canAccessCompany,
+  companyFilterValue,
+  companyIdsOf,
+  isSubAdmin,
+} from '../utils/companyAccess.js'
 
 const ISE = 'Internal Server Error'
 
@@ -20,15 +27,16 @@ const roleCompanyAdmin = 'Company Admin'
 const roleStoreAdmin = 'Store Admin'
 const roleAccountsUser = 'Accounts User'
 const superAdmin = 'Super Admin'
+const roleSubAdmin = 'Sub Admin'
 
 const PASSWORD_MIN_LENGTH = 6
 const BULK_PASSWORD_MIN_LENGTH = 6
 
 // Query field selections (used multiple times)
-const SELECT_ROLE_COMPANY = 'role companyId'
-const SELECT_COMPANY_ROLE = 'companyId role'
+const SELECT_ROLE_COMPANY = 'role companyId assignedCompanies'
+const SELECT_COMPANY_ROLE = 'companyId role assignedCompanies'
 const SELECT_COMPANY_CREATED_BY = 'companyId createdBy role'
-const SELECT_USER_SCOPE = 'role storeId companyId assignedStores'
+const SELECT_USER_SCOPE = 'role storeId companyId assignedStores assignedCompanies'
 const USER_ROLES = [
   roleAdminManager,
   roleTechnician,
@@ -39,6 +47,7 @@ const USER_ROLES = [
   roleSales,
   roleStoreAdmin,
   roleAccountsUser,
+  roleSubAdmin,
 ]
 
 // Roles with assigned stores (for filtering)
@@ -57,6 +66,11 @@ const ERROR_MSGS = {
   FORBIDDEN_USER_NOT_FOUND: 'Forbidden: User not found.',
   ACCOUNTS_USER_SUPER_ADMIN_ONLY:
     'Only Super Admin can create, change or assign the Accounts User role',
+  SUB_ADMIN_SUPER_ADMIN_ONLY:
+    'Only Super Admin can create, change or assign the Sub Admin role',
+  SUB_ADMIN_COMPANIES_REQUIRED: 'Choose at least one company for the Sub Admin',
+  SUB_ADMIN_COMPANY_NOT_FOUND: 'One or more of the chosen companies do not exist',
+  OTHER_COMPANY: 'You can only manage users of the companies assigned to you',
   USER_NOT_FOUND: 'User not found',
 }
 
@@ -162,6 +176,11 @@ const validateUserCreationFields = (
 
 // Helper to validate company scoping for user creation
 const validateCompanyScoping = (companyId, loggedInUser) => {
+  if (isSubAdmin(loggedInUser)) {
+    return canAccessCompany(loggedInUser, companyId)
+      ? null
+      : 'Cannot create user for another company'
+  }
   if (loggedInUser && loggedInUser.role !== superAdmin) {
     if (companyId.toString() !== loggedInUser.companyId.toString()) {
       return 'Cannot create user for another company'
@@ -188,6 +207,13 @@ const validateCreatorCanAssignRole = (loggedInUser, requestedRole) => {
   // An Accounts User sees every company, so only Super Admin creates one.
   if (requestedRole === roleAccountsUser) {
     return ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY
+  }
+  if (requestedRole === roleSubAdmin) {
+    return ERROR_MSGS.SUB_ADMIN_SUPER_ADMIN_ONLY
+  }
+  // Sub Admin: every other role, inside the assigned companies.
+  if (isSubAdmin(loggedInUser)) {
+    return null
   }
   if (loggedInUser.role === roleCompanyAdmin) {
     return requestedRole === roleCompanyAdmin
@@ -229,6 +255,16 @@ const checkEditPermission = (loggedInUser, existingUser) => {
   // Only Super Admin edits an Accounts User (they see every company).
   if (existingUser.role === roleAccountsUser) {
     return ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY
+  }
+  if (existingUser.role === roleSubAdmin) {
+    return ERROR_MSGS.SUB_ADMIN_SUPER_ADMIN_ONLY
+  }
+
+  // Sub Admin: any user of the assigned companies.
+  if (isSubAdmin(loggedInUser)) {
+    return canAccessCompany(loggedInUser, existingUser.companyId)
+      ? null
+      : ERROR_MSGS.OTHER_COMPANY
   }
 
   // Admin Manager and Company Admin can edit users they created
@@ -305,12 +341,23 @@ const validateEditStoreId = (storeId, updateData) => {
   return null
 }
 
+// Sub Admin sees the users of the assigned companies, but not Super Admins,
+// other Sub Admins or Accounts Users (only Super Admin manages those).
+const subAdminUserMatch = (loggedInUser) => ({
+  companyId: companyFilterValue(loggedInUser),
+  role: { $nin: [...SUPER_ADMIN_MANAGED_ROLES] },
+})
+
 // Helper to apply company scoping to pipeline
 const applyCompanyScopingToPipeline = (
   pipeline,
   loggedInUser,
   isSuperAdmin
 ) => {
+  if (isSubAdmin(loggedInUser)) {
+    pipeline.unshift({ $match: subAdminUserMatch(loggedInUser) })
+    return
+  }
   if (!isSuperAdmin && loggedInUser.companyId) {
     pipeline.unshift({ $match: { companyId: loggedInUser.companyId } })
   }
@@ -336,9 +383,13 @@ const buildUploadFilterByCompany = async (loggedInUser, isSuperAdmin) => {
   if (isSuperAdmin) {
     return {}
   }
-  // For Company Admin, filter by company users
+  // For Company Admin, filter by company users (Sub Admin: assigned companies)
   const companyUsers = await userRegistry
-    .find({ companyId: loggedInUser.companyId })
+    .find({
+      companyId: isSubAdmin(loggedInUser)
+        ? companyFilterValue(loggedInUser)
+        : loggedInUser.companyId,
+    })
     .select('_id')
   return { uploadedBy: { $in: companyUsers.map((u) => u._id) } }
 }
@@ -391,6 +442,11 @@ const applyUserScopingToPipeline = (pipeline, loggedInUser, isSuperAdmin) => {
     return null
   }
 
+  if (isSubAdmin(loggedInUser)) {
+    pipeline.unshift({ $match: subAdminUserMatch(loggedInUser) })
+    return null
+  }
+
   if (loggedInUser.role === roleCompanyAdmin) {
     pipeline.unshift({
       $match: { companyId: loggedInUser.companyId },
@@ -437,13 +493,18 @@ const validateAndApplyCompanyFilter = (
     return res.status(400).json({ msg: ERROR_MSGS.INVALID_COMPANY_ID })
   }
 
-  if (!isSuperAdmin && companyId !== loggedInUser.companyId.toString()) {
+  const sameCompany = isSubAdmin(loggedInUser)
+    ? canAccessCompany(loggedInUser, companyId)
+    : companyId === loggedInUser.companyId.toString()
+  if (!isSuperAdmin && !sameCompany) {
     return res.status(403).json({ msg: ERROR_MSGS.FORBIDDEN_DIFFERENT_COMPANY })
   }
 
   const companyObjectId = new mongoose.Types.ObjectId(companyId)
   pipeline.unshift({
-    $match: { companyId: companyObjectId },
+    $match: isSubAdmin(loggedInUser)
+      ? { companyId: companyObjectId, role: { $nin: [...SUPER_ADMIN_MANAGED_ROLES] } }
+      : { companyId: companyObjectId },
   })
 
   return null
@@ -462,12 +523,24 @@ const userList = async (req, res) => {
 
     const pipeline = buildBaseUserPipeline(loggedInUser._id, false)
     pipeline.push({ $project: { password: 0 } }, { $sort: { updatedAt: -1 } })
+    // Sub Admins are listed to Super Admin only.
+    if (!isSuperAdmin) {
+      pipeline.unshift({ $match: { role: { $ne: roleSubAdmin } } })
+    }
 
     // Company scoping - users can only see users from their company
     applyCompanyScopingToPipeline(pipeline, loggedInUser, isSuperAdmin)
 
-    // Filter by companyId if provided in query (only Super Admin can filter by different company)
-    if (req.query.companyId && isSuperAdmin) {
+    // Filter by companyId if provided in query (only Super Admin can filter
+    // by different company; Sub Admin by any assigned company)
+    const canPickCompany =
+      isSuperAdmin ||
+      (isSubAdmin(loggedInUser) && canAccessCompany(loggedInUser, req.query.companyId))
+    if (
+      typeof req.query.companyId === 'string' &&
+      mongoose.Types.ObjectId.isValid(req.query.companyId) &&
+      canPickCompany
+    ) {
       pipeline.unshift({
         $match: { companyId: new mongoose.Types.ObjectId(req.query.companyId) },
       })
@@ -499,6 +572,10 @@ const userSearch = async (req, res) => {
 
     const pipeline = buildBaseUserPipeline(loggedInUser._id, true)
     pipeline.push({ $addFields: { companyName: '$companyData.companyName' } })
+    // Sub Admins are listed to Super Admin only.
+    if (!isSuperAdmin) {
+      pipeline.unshift({ $match: { role: { $ne: roleSubAdmin } } })
+    }
 
     // Filter by companyId if provided in query
     if (companyId) {
@@ -610,12 +687,28 @@ const updatePassword = async (req, res) => {
   }
 }
 
+// Sub Admin's companies: a non-empty list of existing company ids. Returns
+// { ids } (strings, no duplicates) or { error }.
+const validateSubAdminCompanies = async (assignedCompanies) => {
+  if (!Array.isArray(assignedCompanies) || assignedCompanies.length === 0) {
+    return { error: ERROR_MSGS.SUB_ADMIN_COMPANIES_REQUIRED }
+  }
+  const ids = [...new Set(assignedCompanies.map((id) => (typeof id === 'string' ? id.trim() : '')))]
+  if (ids.some((id) => !mongoose.Types.ObjectId.isValid(id) || !/^[a-f\d]{24}$/i.test(id))) {
+    return { error: ERROR_MSGS.SUB_ADMIN_COMPANY_NOT_FOUND }
+  }
+  const found = await companyModel.countDocuments({ _id: { $in: ids } })
+  if (found !== ids.length) {
+    return { error: ERROR_MSGS.SUB_ADMIN_COMPANY_NOT_FOUND }
+  }
+  return { ids }
+}
+
 // ---------------- Create User ----------------
 const createUser = async (req, res) => {
   const userDetail = req.body
   try {
     const {
-      companyId,
       email,
       password,
       role,
@@ -623,6 +716,22 @@ const createUser = async (req, res) => {
       assignedStores,
       storeId,
     } = userDetail
+    let { companyId } = userDetail
+
+    // Sub Admin: the chosen companies; the first one is their companyId.
+    let subAdminCompanies = []
+    if (role === roleSubAdmin) {
+      const creator = await userRegistry.findById(req.userId).select('role')
+      if (creator?.role !== superAdmin) {
+        return res.status(403).json({ msg: ERROR_MSGS.SUB_ADMIN_SUPER_ADMIN_ONLY })
+      }
+      const checked = await validateSubAdminCompanies(userDetail.assignedCompanies)
+      if (checked.error) {
+        return res.status(422).json({ msg: checked.error })
+      }
+      subAdminCompanies = checked.ids
+      companyId = subAdminCompanies[0]
+    }
 
     // Validate required fields
     const requiredFieldsError = validateUserCreationFields(
@@ -682,13 +791,11 @@ const createUser = async (req, res) => {
       return res.status(500).json({ msg: passwordError })
     }
 
-    // Validate store assignments
-    const storeValidation = await validateStoreAssignment(
-      storeId,
-      assignedStores,
-      role,
-      companyId
-    )
+    // Validate store assignments (a Sub Admin has no store)
+    const storeValidation =
+      role === roleSubAdmin
+        ? { shouldUseAssignedStores: false, validatedAssignedStores: [] }
+        : await validateStoreAssignment(storeId, assignedStores, role, companyId)
     if (storeValidation.error) {
       return res.status(400).json({ msg: storeValidation.error })
     }
@@ -714,8 +821,9 @@ const createUser = async (req, res) => {
       address: userDetail.address,
       city: userDetail.city,
       companyId,
-      storeId: resolvedStore.storeId,
-      assignedStores: resolvedStore.assignedStores,
+      storeId: role === roleSubAdmin ? undefined : resolvedStore.storeId,
+      assignedStores: role === roleSubAdmin ? [] : resolvedStore.assignedStores,
+      assignedCompanies: subAdminCompanies,
       createdBy: req.userId || undefined, // Store who created this user
     })
 
@@ -739,6 +847,7 @@ const editUser = async (req, res) => {
     delete updateData.password
     delete updateData._id
     delete updateData.companyId // Cannot change company
+    delete updateData.assignedCompanies // set below, Super Admin + Sub Admin only
 
     if (!userID || typeof userID !== 'string' || !mongoose.Types.ObjectId.isValid(userID)) {
       return res.status(422).json({ msg: 'Valid userID is required' })
@@ -771,6 +880,28 @@ const editUser = async (req, res) => {
     }
     if (role === roleAccountsUser && loggedInUser.role !== superAdmin) {
       return res.status(403).json({ msg: ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY })
+    }
+    if (role === roleSubAdmin && loggedInUser.role !== superAdmin) {
+      return res.status(403).json({ msg: ERROR_MSGS.SUB_ADMIN_SUPER_ADMIN_ONLY })
+    }
+
+    // Sub Admin companies: required while the user is (or becomes) a Sub
+    // Admin, cleared when they stop being one.
+    const finalRole = role || existingUser.role
+    if (finalRole === roleSubAdmin) {
+      const changing = role === roleSubAdmin && existingUser.role !== roleSubAdmin
+      if (changing || req.body.assignedCompanies !== undefined) {
+        const checked = await validateSubAdminCompanies(req.body.assignedCompanies)
+        if (checked.error) {
+          return res.status(422).json({ msg: checked.error })
+        }
+        updateData.assignedCompanies = checked.ids
+        updateData.companyId = checked.ids[0]
+        updateData.storeId = null
+        updateData.assignedStores = []
+      }
+    } else if (existingUser.role === roleSubAdmin) {
+      updateData.assignedCompanies = []
     }
 
     // Validate assigned stores if provided
@@ -842,6 +973,18 @@ const deleteUser = async (req, res) => {
     // Only Super Admin removes an Accounts User (they see every company).
     if (!isSuperAdmin && userToDelete.role === roleAccountsUser) {
       return res.status(403).json({ msg: ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY })
+    }
+    if (!isSuperAdmin && SUPER_ADMIN_MANAGED_ROLES.has(userToDelete.role)) {
+      return res.status(403).json({ msg: ERROR_MSGS.SUB_ADMIN_SUPER_ADMIN_ONLY })
+    }
+
+    // Sub Admin: any user of the assigned companies.
+    if (isSubAdmin(loggedInUser)) {
+      if (!canAccessCompany(loggedInUser, userToDelete.companyId)) {
+        return res.status(403).json({ msg: ERROR_MSGS.OTHER_COMPANY })
+      }
+      await userRegistry.findByIdAndDelete(userID)
+      return res.status(200).json({ message: 'User deleted successfully' })
     }
 
     const hasPermission =
@@ -979,11 +1122,13 @@ const getUploadLogDetails = async (req, res) => {
           msg: 'Forbidden: You can only view upload logs from your company.',
         })
       }
-      const scopingError = validateUserCompanyScoping(
-        parentJob.uploadedBy.companyId,
-        loggedInUser.companyId,
-        false
-      )
+      const scopingError = isSubAdmin(loggedInUser)
+        ? !canAccessCompany(loggedInUser, parentJob.uploadedBy.companyId)
+        : validateUserCompanyScoping(
+            parentJob.uploadedBy.companyId,
+            loggedInUser.companyId,
+            false
+          )
       if (scopingError) {
         return res.status(403).json({
           msg: 'Forbidden: You can only view upload logs from your company.',
@@ -1050,11 +1195,13 @@ const assignStores = async (req, res) => {
       .findById(req.userId)
       .select(SELECT_COMPANY_ROLE)
     const isSuperAdmin = loggedInUser.role === superAdmin
-    const scopingError = validateUserCompanyScoping(
-      user.companyId,
-      loggedInUser.companyId,
-      isSuperAdmin
-    )
+    const scopingError = isSubAdmin(loggedInUser)
+      ? !canAccessCompany(loggedInUser, user.companyId) && ERROR_MSGS.OTHER_COMPANY
+      : validateUserCompanyScoping(
+          user.companyId,
+          loggedInUser.companyId,
+          isSuperAdmin
+        )
     if (scopingError) {
       return res.status(403).json({ msg: scopingError })
     }

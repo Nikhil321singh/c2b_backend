@@ -21,6 +21,7 @@ import {
   ROLE_MANAGER,
   ROLE_ADMIN_MANAGER,
   ROLE_ACCOUNTS_USER,
+  ROLE_SUB_ADMIN,
   LEAD_PAYMENT_PENDING_STATUS,
 } from './validation.js'
 import { syncLeadStatus } from './processing.js'
@@ -65,6 +66,8 @@ const notifyPayoutApprovers = async (payout) => {
         role: ROLE_COMPANY_ADMIN,
         companyId: payout.companyId,
       },
+      // Sub Admin: payouts of the assigned companies.
+      { role: ROLE_SUB_ADMIN, assignedCompanies: payout.companyId },
       {
         role: { $in: [ROLE_MANAGER, ROLE_ADMIN_MANAGER] },
         companyId: payout.companyId,

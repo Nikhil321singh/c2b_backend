@@ -41,6 +41,7 @@ import {
   isBankTransferPayout,
   ADMIN_ROLES,
   ALL_COMPANY_ROLES,
+  ROLE_SUB_ADMIN,
   ROLE_MANAGER,
   validateApprovalDecision,
 } from './validation.js'
@@ -58,6 +59,7 @@ import {
 import { expireAwaitingPayoutIfNeeded } from './customer.js'
 import { loadActor, assertPayoutAccess } from './access.js'
 import { attachPayoutLogisticsStatus } from '../logisticsStatusLookup.js'
+import { canAccessCompany, companyFilterValue } from '../../utils/companyAccess.js'
 
 const PAYOUT_NOT_FOUND_MESSAGE = 'Payout not found'
 
@@ -278,8 +280,11 @@ const enquireBankTransferStatus = async (payout, actorId) => {
 // screen are added on top of it and can only narrow it, never widen it.
 const buildPayoutScope = (actor, actorId) => {
   const filter = {}
-  // Super Admin and Accounts User see every company's payouts.
-  if (!ALL_COMPANY_ROLES.has(actor.role)) {
+  // Super Admin and Accounts User see every company's payouts; a Sub Admin
+  // the assigned companies' payouts.
+  if (actor.role === ROLE_SUB_ADMIN) {
+    filter.companyId = companyFilterValue(actor)
+  } else if (!ALL_COMPANY_ROLES.has(actor.role)) {
     filter.companyId = actor.companyId
   }
   if (actor.role === ROLE_MANAGER) {
@@ -365,6 +370,8 @@ const buildPayoutListFilter = (actor, query, actorId) => {
   if (companyId) {
     if (ALL_COMPANY_ROLES.has(actor.role)) {
       filter.companyId = companyId
+    } else if (actor.role === ROLE_SUB_ADMIN) {
+      filter.companyId = canAccessCompany(actor, companyId) ? companyId : NO_MATCH
     } else if (String(actor.companyId) !== companyId) {
       filter.companyId = NO_MATCH
     }
@@ -912,7 +919,7 @@ export const getPayoutFilterOptions = async ({ actorId }) => {
     UsersModel.find({ _id: { $in: present(approverIds) } }).select('name email').lean(),
   ])
   return {
-    canFilterCompany: ALL_COMPANY_ROLES.has(actor.role),
+    canFilterCompany: ALL_COMPANY_ROLES.has(actor.role) || actor.role === ROLE_SUB_ADMIN,
     companies: companies
       .map((row) => ({ value: String(row._id), label: row.name || 'Unnamed company' }))
       .sort(byLabel),

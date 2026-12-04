@@ -8,6 +8,11 @@ import leadModel from '../models/leadsModel.js'
 import timeRangeCal from '../utils/timeRangeCal.js'
 import AWS from 'aws-sdk'
 import { ROLES } from '../middlewares/rbac.js'
+import {
+  canAccessCompany,
+  companyFilterValue,
+  isSubAdmin,
+} from '../utils/companyAccess.js'
 import mongoose from 'mongoose'
 import { parseFile } from '../utils/fileParsingUtils.js'
 import { safeLog } from '../utils/piiMasking.js'
@@ -42,6 +47,7 @@ const ROLE_NAMES = {
 
 const PAYOUT_CONFIGURATION_ROLES = new Set([
   ROLES.SUPER_ADMIN,
+  ROLES.SUB_ADMIN,
   ROLES.COMPANY_ADMIN,
   ROLES.ADMIN_MANAGER,
 ])
@@ -109,10 +115,12 @@ const create = async (req, res) => {
       return res.status(400).json({ message: 'companyId is required' })
     }
 
-    // Company scoping check
+    // Company scoping check (Sub Admin: any assigned company)
     if (
       req.userRole !== ROLES.SUPER_ADMIN &&
-      req.body.companyId.toString() !== req.userCompanyId.toString()
+      (isSubAdmin(req.scopeUser)
+        ? !canAccessCompany(req.scopeUser, req.body.companyId)
+        : req.body.companyId.toString() !== req.userCompanyId.toString())
     ) {
       return res
         .status(403)
@@ -165,7 +173,9 @@ const update = async (req, res) => {
     }
     if (
       req.userRole !== ROLES.SUPER_ADMIN &&
-      String(existingStore.companyId) !== String(req.userCompanyId)
+      (isSubAdmin(req.scopeUser)
+        ? !canAccessCompany(req.scopeUser, existingStore.companyId)
+        : String(existingStore.companyId) !== String(req.userCompanyId))
     ) {
       return res
         .status(403)
@@ -197,8 +207,26 @@ const update = async (req, res) => {
   }
 }
 
+// Sub Admin: only stores of the assigned companies.
+const subAdminStoreDenied = async (req) => {
+  if (!isSubAdmin(req.scopeUser)) {
+    return false
+  }
+  const storeId = req.query._id || req.query.id
+  if (!mongoose.isValidObjectId(storeId)) {
+    return false
+  }
+  const store = await storeModel.findById(storeId).select('companyId').lean()
+  return Boolean(store) && !canAccessCompany(req.scopeUser, store.companyId)
+}
+
 const deleteById = async (req, res) => {
   try {
+    if (await subAdminStoreDenied(req)) {
+      return res
+        .status(403)
+        .json({ message: 'Cannot delete a store from another company' })
+    }
     const result = await storeModel.findByIdAndDelete({
       _id: req.query._id || req.query.id,
     })
@@ -210,6 +238,11 @@ const deleteById = async (req, res) => {
 
 const findById = async (req, res) => {
   try {
+    if (await subAdminStoreDenied(req)) {
+      return res
+        .status(403)
+        .json({ message: 'Cannot view a store from another company' })
+    }
     const storeData = await storeModel.findById({
       _id: req.query._id || req.query.id,
     })
@@ -225,7 +258,7 @@ const findAll = async (req, res) => {
   try {
     const userId = req.userId
     const user = await UsersModel.findById(userId).select(
-      'role storeId companyId assignedStores',
+      'role storeId companyId assignedStores assignedCompanies',
     )
     if (!user) {
       return res.status(403).json({ message: 'EHRTEHGUTIGHHU4' })
@@ -239,7 +272,9 @@ const findAll = async (req, res) => {
     const skip = (page - 1) * limit
 
     // Company scoping - users can only see stores from their company
-    if (user.role !== ROLES.SUPER_ADMIN) {
+    if (isSubAdmin(user)) {
+      query.companyId = companyFilterValue(user)
+    } else if (user.role !== ROLES.SUPER_ADMIN) {
       query.companyId = user.companyId
     }
 
@@ -519,6 +554,11 @@ const applyCompanyAndStoreFiltering = (
     })
     return true
   }
+  // Sub Admin with no company picked: every assigned company.
+  if (isSubAdmin(user)) {
+    pipeline.push({ $match: { 'store.companyId': companyFilterValue(user) } })
+    return true
+  }
   // Apply role-based filtering if no companyId filter was applied
   if (!isSuperAdmin) {
     const storeFilter = buildStoreAccessFilter(user, isCompanyAdmin)
@@ -719,7 +759,10 @@ const validateCompanyFilter = (companyId, isSuperAdmin, user) => {
     }
   }
 
-  if (!isSuperAdmin && companyId !== user.companyId.toString()) {
+  const allowed = isSubAdmin(user)
+    ? canAccessCompany(user, companyId)
+    : companyId === user.companyId.toString()
+  if (!isSuperAdmin && !allowed) {
     return {
       status: 403,
       message: 'Forbidden: Cannot access reports from another company',
@@ -755,7 +798,7 @@ const adminReport = async (req, res) => {
   try {
     const userId = req.userId
     const user = await UsersModel.findById(userId).select(
-      'role storeId companyId assignedStores',
+      'role storeId companyId assignedStores assignedCompanies',
     )
     if (!user) {
       return res.status(403).json({ message: MESSAGES.FORBIDDEN_USER })

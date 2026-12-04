@@ -10,6 +10,7 @@ const roleAdminManager = 'Admin Manager'
 const roleTechnician = 'Technician'
 const roleManager = 'Manager'
 const roleAccountsUser = 'Accounts User'
+const roleSubAdmin = 'Sub Admin'
 const BULK_PASSWORD_MIN_LENGTH = 6
 const ROLES_WITH_ASSIGNED_STORES = [
   roleAdminManager,
@@ -160,8 +161,12 @@ export const buildLookupMaps = async (loggedInUser) => {
   const isSuperAdmin = loggedInUser.role === superAdmin
   const StoreModel = mongoose.model('store')
 
-  const storeFilter =
-    !isSuperAdmin && loggedInUser.companyId
+  const isSub = loggedInUser.role === roleSubAdmin
+  const subCompanies = { $in: loggedInUser.assignedCompanies || [] }
+
+  const storeFilter = isSub
+    ? { companyId: subCompanies }
+    : !isSuperAdmin && loggedInUser.companyId
       ? { companyId: loggedInUser.companyId }
       : {}
 
@@ -170,8 +175,9 @@ export const buildLookupMaps = async (loggedInUser) => {
     allStores.map((s) => [s.storeName.toLowerCase(), s._id])
   )
 
-  const companyFilter =
-    !isSuperAdmin && loggedInUser.companyId
+  const companyFilter = isSub
+    ? { _id: subCompanies }
+    : !isSuperAdmin && loggedInUser.companyId
       ? { _id: loggedInUser.companyId }
       : {}
   const allCompanies = await companyModel.find(companyFilter, 'companyCode _id')
@@ -267,6 +273,11 @@ export const processSingleRow = async (row, index, context) => {
   const role = normalizedRow.Role
   if (role === roleAccountsUser && loggedInUser.role !== superAdmin) {
     errors.push('Only Super Admin can create an Accounts User.')
+  }
+  // A Sub Admin needs a list of companies, which the sheet cannot carry:
+  // create them from Register User.
+  if (role === roleSubAdmin) {
+    errors.push('Create a Sub Admin from Register User, not by bulk upload.')
   }
   const companyAdminErrors = validateCompanyAdminForBulkUpload(
     role,

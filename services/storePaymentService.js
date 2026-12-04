@@ -7,6 +7,7 @@ import companyModel from '../models/companyModel.js'
 import { attachLotLogisticsStatus } from './logisticsStatusLookup.js'
 import transporter from '../utils/transporter.js'
 import { ROLES } from '../middlewares/rbac.js'
+import { canAccessCompany, companyFilterValue } from '../utils/companyAccess.js'
 import { safeLog } from '../utils/piiMasking.js'
 import { createPdfBuffer, uploadPdfToS3 } from '../utils/invoiceHelpers.js'
 import {
@@ -46,6 +47,7 @@ const ALL_COMPANY_ROLES = new Set([ROLES.SUPER_ADMIN, ROLES.ACCOUNTS_USER])
 
 const REQUEST_ROLES = new Set([
   ROLES.SUPER_ADMIN,
+  ROLES.SUB_ADMIN,
   ROLES.COMPANY_ADMIN,
   ROLES.STORE_ADMIN,
   ROLES.MANAGER,
@@ -106,7 +108,7 @@ const assertRequestScope = (actor, leadStoreId, leadCompanyId) => {
   if (actor.role === ROLES.SUPER_ADMIN) {
     return
   }
-  if (toId(actor.companyId) !== toId(leadCompanyId)) {
+  if (!canAccessCompany(actor, leadCompanyId)) {
     throw new StorePaymentError('Cannot request payment for another company', 403)
   }
   if (
@@ -121,7 +123,8 @@ const assertQueueScope = (actor, lot) => {
   if (ALL_COMPANY_ROLES.has(actor.role)) {
     return
   }
-  if (toId(actor.companyId) !== toId(lot.companyId)) {
+  // Own company; a Sub Admin any assigned company.
+  if (!canAccessCompany(actor, lot.companyId)) {
     throw new StorePaymentError('Cannot access another company payment', 403)
   }
   if (
@@ -396,7 +399,9 @@ const buildListScope = (actor, query) => {
   // the customer; they are not store payment requests.
   const filter = { source: { $ne: 'PAYOUT' } }
   // Super Admin and Accounts User see every company's store payments.
-  if (!ALL_COMPANY_ROLES.has(actor.role)) {
+  if (actor.role === ROLES.SUB_ADMIN) {
+    filter.companyId = companyFilterValue(actor)
+  } else if (!ALL_COMPANY_ROLES.has(actor.role)) {
     filter.companyId = actor.companyId
   }
   if ([ROLES.STORE_ADMIN, ROLES.MANAGER, 'Admin'].includes(actor.role)) {
@@ -416,8 +421,13 @@ const buildListScope = (actor, query) => {
   // stay on their own company; picking another one shows nothing.
   const pickedCompany = plainId(query.companyId)
   if (pickedCompany) {
-    if (ALL_COMPANY_ROLES.has(actor.role)) {
+    if (
+      ALL_COMPANY_ROLES.has(actor.role) ||
+      (actor.role === ROLES.SUB_ADMIN && canAccessCompany(actor, pickedCompany))
+    ) {
       filter.companyId = new mongoose.Types.ObjectId(pickedCompany)
+    } else if (actor.role === ROLES.SUB_ADMIN) {
+      filter.companyId = { $in: [] }
     } else if (String(actor.companyId) !== pickedCompany) {
       filter.companyId = { $in: [] }
     }
@@ -552,8 +562,11 @@ const listStoreOptions = async (actor) => {
 
 // Companies that have requests, for the Company filter. Only Super Admin and
 // Accounts User see every company, so only they get the list.
+const canPickCompany = (actor) =>
+  ALL_COMPANY_ROLES.has(actor.role) || actor.role === ROLES.SUB_ADMIN
+
 const listCompanyOptions = async (actor) => {
-  if (!ALL_COMPANY_ROLES.has(actor.role)) {
+  if (!canPickCompany(actor)) {
     return []
   }
   const scope = buildListScope(actor, {})
@@ -599,7 +612,7 @@ export const listStorePayments = async ({ actorId, query = {} }) => {
     page,
     limit,
     ...(stores ? { stores } : {}),
-    ...(companies ? { companies, canFilterCompany: ALL_COMPANY_ROLES.has(actor.role) } : {}),
+    ...(companies ? { companies, canFilterCompany: canPickCompany(actor) } : {}),
   }
 }
 
@@ -633,7 +646,8 @@ const loadActionContext = async (actorId, paymentId) => {
 }
 
 const assertAccountsAction = (actor) => {
-  if (![ROLES.ACCOUNTS_USER, ROLES.SUPER_ADMIN].includes(actor.role)) {
+  // Sub Admin: the lot's company was checked in loadActionContext.
+  if (![ROLES.ACCOUNTS_USER, ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN].includes(actor.role)) {
     throw new StorePaymentError(
       'Only an Accounts User can perform this action',
       403,
@@ -911,6 +925,9 @@ export const unflagStorePayment = async ({
 
 const assertPaymentActor = (actor, lot) => {
   if (actor.role === ROLES.SUPER_ADMIN) {
+    return
+  }
+  if (actor.role === ROLES.SUB_ADMIN && canAccessCompany(actor, lot.companyId)) {
     return
   }
   if (

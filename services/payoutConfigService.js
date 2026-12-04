@@ -8,9 +8,10 @@ import companyModel from '../models/companyModel.js'
 import storeModel from '../models/storeModel.js'
 import { ROLES } from '../middlewares/rbac.js'
 import { normalizePayoutSettings } from '../controller/storeController.js'
+import { canAccessCompany, isSubAdmin } from '../utils/companyAccess.js'
 
 // Only company owners/superadmins manage payout configuration.
-const CONFIG_ROLES = new Set([ROLES.SUPER_ADMIN, ROLES.COMPANY_ADMIN])
+const CONFIG_ROLES = new Set([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.COMPANY_ADMIN])
 
 export class PayoutConfigError extends Error {
   constructor(message, statusCode = 400) {
@@ -26,7 +27,7 @@ const asObject = (value) =>
 const resolveActor = async (actorId) => {
   const actor = await usersModel
     .findById(actorId)
-    .select('role companyId')
+    .select('role companyId assignedCompanies')
     .lean()
   if (!actor) {
     throw new PayoutConfigError('User not found', 404)
@@ -49,6 +50,14 @@ const resolveCompanyId = (actor, requestedCompanyId) => {
     }
     return id
   }
+  // Sub Admin: any assigned company (default: the first one).
+  if (isSubAdmin(actor)) {
+    const id = requestedCompanyId ? toId(requestedCompanyId) : toId(actor.companyId)
+    if (!id || !canAccessCompany(actor, id)) {
+      throw new PayoutConfigError('Cannot access another company', 403)
+    }
+    return id
+  }
   if (requestedCompanyId && toId(requestedCompanyId) !== toId(actor.companyId)) {
     throw new PayoutConfigError('Cannot access another company', 403)
   }
@@ -59,7 +68,7 @@ const assertStoreAccess = (actor, store) => {
   if (actor.role === ROLES.SUPER_ADMIN) {
     return
   }
-  if (toId(actor.companyId) !== toId(store.companyId)) {
+  if (!canAccessCompany(actor, store.companyId)) {
     throw new PayoutConfigError('Cannot access a store outside your company', 403)
   }
 }
