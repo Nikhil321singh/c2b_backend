@@ -65,6 +65,8 @@ const run = async (actor, query, data = {}) => {
     }
     return chain(data.stores || [])
   })
+  // Company tab label lookup (focus company by code).
+  fake(companyModel, 'findOne', () => chain(null))
   fake(companyModel, 'find', (q) => {
     seen.companyQuery = q
     return chain(data.companies || [])

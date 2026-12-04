@@ -8,6 +8,7 @@ import { attachLotLogisticsStatus } from './logisticsStatusLookup.js'
 import transporter from '../utils/transporter.js'
 import { ROLES } from '../middlewares/rbac.js'
 import { canAccessCompany, companyFilterValue } from '../utils/companyAccess.js'
+import { applyCompanyTab, focusCompanyInfo } from '../utils/companyTab.js'
 import { safeLog } from '../utils/piiMasking.js'
 import { createPdfBuffer, uploadPdfToS3 } from '../utils/invoiceHelpers.js'
 import {
@@ -592,6 +593,7 @@ export const listStorePayments = async ({ actorId, query = {} }) => {
   const limit = Math.min(Math.max(Number(query.limit) || 25, 1), 100)
   const filter = buildListScope(actor, query)
   await applyRequestFilters(filter, query)
+  await applyCompanyTab(filter, query.tab)
   const withOptions = query.withStores === 'true'
   const [items, total, stores, companies] = await Promise.all([
     lotPopulate(
@@ -613,6 +615,8 @@ export const listStorePayments = async ({ actorId, query = {} }) => {
     limit,
     ...(stores ? { stores } : {}),
     ...(companies ? { companies, canFilterCompany: canPickCompany(actor) } : {}),
+    // Company tabs (focus company / other companies) for multi-company users.
+    ...(withOptions && canPickCompany(actor) ? { focusCompany: await focusCompanyInfo() } : {}),
   }
 }
 

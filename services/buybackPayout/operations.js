@@ -60,6 +60,7 @@ import { expireAwaitingPayoutIfNeeded } from './customer.js'
 import { loadActor, assertPayoutAccess } from './access.js'
 import { attachPayoutLogisticsStatus } from '../logisticsStatusLookup.js'
 import { canAccessCompany, companyFilterValue } from '../../utils/companyAccess.js'
+import { applyCompanyTab, focusCompanyInfo } from '../../utils/companyTab.js'
 
 const PAYOUT_NOT_FOUND_MESSAGE = 'Payout not found'
 
@@ -873,6 +874,7 @@ export const listPayoutsForUser = async ({ actorId, query = {} }) => {
   const actor = await loadActor(actorId)
   const filter = buildPayoutListFilter(actor, query, actorId)
   await applyPayoutSearch(filter, query)
+  await applyCompanyTab(filter, query.tab)
   const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 100)
   const page = Math.max(Number(query.page) || 1, 1)
   const [items, total] = await Promise.all([
@@ -918,8 +920,11 @@ export const getPayoutFilterOptions = async ({ actorId }) => {
     UsersModel.find({ _id: { $in: present(payerIds) } }).select('name email').lean(),
     UsersModel.find({ _id: { $in: present(approverIds) } }).select('name email').lean(),
   ])
+  const canFilterCompany = ALL_COMPANY_ROLES.has(actor.role) || actor.role === ROLE_SUB_ADMIN
   return {
-    canFilterCompany: ALL_COMPANY_ROLES.has(actor.role) || actor.role === ROLE_SUB_ADMIN,
+    canFilterCompany,
+    // Company tabs (focus company / other companies) for multi-company users.
+    ...(canFilterCompany ? { focusCompany: await focusCompanyInfo() } : {}),
     companies: companies
       .map((row) => ({ value: String(row._id), label: row.name || 'Unnamed company' }))
       .sort(byLabel),
