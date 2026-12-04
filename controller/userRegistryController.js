@@ -27,7 +27,7 @@ const BULK_PASSWORD_MIN_LENGTH = 6
 // Query field selections (used multiple times)
 const SELECT_ROLE_COMPANY = 'role companyId'
 const SELECT_COMPANY_ROLE = 'companyId role'
-const SELECT_COMPANY_CREATED_BY = 'companyId createdBy'
+const SELECT_COMPANY_CREATED_BY = 'companyId createdBy role'
 const SELECT_USER_SCOPE = 'role storeId companyId assignedStores'
 const USER_ROLES = [
   roleAdminManager,
@@ -55,6 +55,8 @@ const ERROR_MSGS = {
     'Forbidden: Cannot search users from another company',
   NOT_ASSIGNED_TO_STORE: 'User not assigned to a store.',
   FORBIDDEN_USER_NOT_FOUND: 'Forbidden: User not found.',
+  ACCOUNTS_USER_SUPER_ADMIN_ONLY:
+    'Only Super Admin can create, change or assign the Accounts User role',
   USER_NOT_FOUND: 'User not found',
 }
 
@@ -183,6 +185,10 @@ const validateCreatorCanAssignRole = (loggedInUser, requestedRole) => {
   if (loggedInUser.role === superAdmin) {
     return null
   }
+  // An Accounts User sees every company, so only Super Admin creates one.
+  if (requestedRole === roleAccountsUser) {
+    return ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY
+  }
   if (loggedInUser.role === roleCompanyAdmin) {
     return requestedRole === roleCompanyAdmin
       ? 'Company Admin cannot assign another Company Admin'
@@ -218,6 +224,11 @@ const checkEditPermission = (loggedInUser, existingUser) => {
   // Super Admin can edit anyone
   if (loggedInUser.role === superAdmin) {
     return null
+  }
+
+  // Only Super Admin edits an Accounts User (they see every company).
+  if (existingUser.role === roleAccountsUser) {
+    return ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY
   }
 
   // Admin Manager and Company Admin can edit users they created
@@ -758,6 +769,9 @@ const editUser = async (req, res) => {
         .status(422)
         .json({ msg: 'Cannot Assign This Role Out of Scope' })
     }
+    if (role === roleAccountsUser && loggedInUser.role !== superAdmin) {
+      return res.status(403).json({ msg: ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY })
+    }
 
     // Validate assigned stores if provided
     const assignedStoresError = await validateEditAssignedStores(
@@ -824,6 +838,11 @@ const deleteUser = async (req, res) => {
     const isCreator =
       userToDelete.createdBy &&
       userToDelete.createdBy.toString() === loggedInUser._id.toString()
+
+    // Only Super Admin removes an Accounts User (they see every company).
+    if (!isSuperAdmin && userToDelete.role === roleAccountsUser) {
+      return res.status(403).json({ msg: ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY })
+    }
 
     const hasPermission =
       isSuperAdmin || (isAdminManagerOrCompanyAdmin && isCreator)

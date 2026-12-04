@@ -9,6 +9,7 @@ const superAdmin = 'Super Admin'
 const roleAdminManager = 'Admin Manager'
 const roleTechnician = 'Technician'
 const roleManager = 'Manager'
+const roleAccountsUser = 'Accounts User'
 const BULK_PASSWORD_MIN_LENGTH = 6
 const ROLES_WITH_ASSIGNED_STORES = [
   roleAdminManager,
@@ -264,6 +265,9 @@ export const processSingleRow = async (row, index, context) => {
   }
 
   const role = normalizedRow.Role
+  if (role === roleAccountsUser && loggedInUser.role !== superAdmin) {
+    errors.push('Only Super Admin can create an Accounts User.')
+  }
   const companyAdminErrors = validateCompanyAdminForBulkUpload(
     role,
     companyId,

@@ -217,6 +217,17 @@ const handleVerifyOTP = async (req, res) => {
 
 const updateUserStatus = async (req, res, next) => {
   try {
+    // Only Super Admin enables / disables an Accounts User (they see every
+    // company's payouts and store payments).
+    const [actor, target] = await Promise.all([
+      users.findById(req.userId).select('role'),
+      users.findById(req.body.id).select('role'),
+    ])
+    if (target?.role === 'Accounts User' && actor?.role !== 'Super Admin') {
+      return res.status(403).json({
+        message: 'Only Super Admin can create, change or assign the Accounts User role',
+      })
+    }
     await users.findByIdAndUpdate(
       { _id: req.body.id },
       { status: req.body.status },
