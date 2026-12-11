@@ -34,6 +34,11 @@ buybackPayoutRoute
   )
   .get('/', verifyToken, buybackPayoutController.list)
   .get(
+    '/filter-options',
+    verifyToken,
+    buybackPayoutController.filterOptions,
+  )
+  .get(
     '/configuration-status',
     verifyToken,
     buybackPayoutController.configurationStatus,

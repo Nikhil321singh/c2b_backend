@@ -47,7 +47,7 @@ UsersRoute
   .put(
     '/updateUserStatus',
     verifyToken,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER]),
     encryptRequestPII,
     applyFieldLevelAccess,
     usersController.updateUserStatus,

@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken'
 import users from '../models/UsersModel.js'
 import { safeLog } from '../utils/piiMasking.js'
+import { ACCOUNT_INACTIVE_CODE, ACCOUNT_INACTIVE_MESSAGE, isInactiveUser } from '../utils/accountStatus.js'
 
 const allowedDomains = 'https://buyback.grest.in'
 
@@ -34,10 +35,15 @@ const authJwt = async (req, res, next) => {
     })
 
     // Check token version to ensure session is still valid
-    const user = await users.findById(decoded.userId).select('tokenVersion role name email storeId')
+    const user = await users.findById(decoded.userId).select('tokenVersion role name email storeId status')
 
     if (!user) {
       return res.status(401).send({ message: 'User not found!' })
+    }
+
+    // Turned inactive while signed in: end the session with a clear message.
+    if (isInactiveUser(user)) {
+      return res.status(401).send({ code: ACCOUNT_INACTIVE_CODE, message: ACCOUNT_INACTIVE_MESSAGE })
     }
 
     // Verify token version matches (for session invalidation)

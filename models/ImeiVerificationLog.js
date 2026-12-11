@@ -42,6 +42,16 @@ const imeiVerificationLogSchema = new Schema(
       type: Boolean,
       required: true,
     },
+    // referenceId of the original C-DOT check when the result was reused
+    // within the validity window; null means C-DOT was actually called.
+    imei1CachedFrom: {
+      type: String,
+      default: null,
+    },
+    imei2CachedFrom: {
+      type: String,
+      default: null,
+    },
     referenceId: {
       type: String,
       required: true,
@@ -61,6 +71,7 @@ const imeiVerificationLogSchema = new Schema(
 )
 
 imeiVerificationLogSchema.index({ imei1: 1, verifiedAt: -1 })
+imeiVerificationLogSchema.index({ imei2: 1, verifiedAt: -1 })
 imeiVerificationLogSchema.index({ storeId: 1, verifiedAt: -1 })
 imeiVerificationLogSchema.index({ agentId: 1, verifiedAt: -1 })
 

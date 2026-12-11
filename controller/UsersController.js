@@ -1,3 +1,4 @@
+import { inactiveAccountBody, isInactiveUser } from '../utils/accountStatus.js'
 import users from '../models/UsersModel.js'
 import jwt from 'jsonwebtoken'
 import bcrypt from 'bcryptjs'
@@ -6,6 +7,7 @@ import otpGenerator from 'otp-generator'
 import transporter from '../utils/mailTransporter.js'
 import { safeLog } from '../utils/piiMasking.js'
 import { auditLog } from '../middlewares/logSanitization.js'
+import { canAccessCompany, isSubAdmin } from '../utils/companyAccess.js'
 
 const JWT_SECERET = process.env.JWT_SECERET
 const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || process.env.JWT_SECERET + '_refresh'
@@ -54,13 +56,15 @@ const updateEditUsers = async (req, res, next) => {
       password: hashedPassword,
     }
 
-    const data = await users.findOne({ _id: req.body._id })
-
-    if (data) {
-      await users.findByIdAndUpdate(id, {
-        $set: dataToSave,
+    // Existing users are edited only through PUT /api/userregistry/update,
+    // which checks scope and allowed fields and logs the change with a
+    // reason. (Looking up { _id: undefined } here used to match the first
+    // user in the database and overwrite it.)
+    if (id !== undefined && id !== null && id !== '') {
+      return res.status(403).json({
+        success: false,
+        message: 'Edit users from Register User (PUT /api/userregistry/update)',
       })
-      return res.status(200).json({ messgae: 'users updated' })
     }
 
     const { name, email, phoneNumber, state, city } = req.body
@@ -98,6 +102,7 @@ const login = async (req, res) => {
       .findOne({ email })
       .populate('storeId', 'storeName region')
       .populate('companyId', 'name')
+      .populate('assignedCompanies', 'name')
       .populate('createdBy', 'name')
       .lean()
 
@@ -140,6 +145,20 @@ const login = async (req, res) => {
         .json({ status: '400', message: 'Incorrect Password' })
     }
 
+    // Inactive account: checked after the password, so a wrong password
+    // never reveals whether an account is active.
+    if (isInactiveUser(user)) {
+      auditLog('AUTH_FAILED', {
+        userId: user._id,
+        action: 'LOGIN_FAILED',
+        reason: 'Account inactive',
+        email: email,
+        ipAddress: req.ip || req.connection?.remoteAddress,
+        userAgent: req.get(USER_AGENT_HEADER),
+      })
+      return res.status(403).json(inactiveAccountBody())
+    }
+
     const { authToken, refreshToken } = generateTokens(user, store)
 
     await users.findByIdAndUpdate(user._id, {
@@ -166,6 +185,14 @@ const login = async (req, res) => {
       website: user.website,
       profileImage: user.profileImage,
       phoneNumber: user.phoneNumber,
+      // Sub Admin: the companies Super Admin assigned ({ _id, name }).
+      ...(user.role === 'Sub Admin'
+        ? {
+            assignedCompanies: (user.assignedCompanies || [])
+              .filter(Boolean)
+              .map((item) => ({ _id: item._id, name: item.name })),
+          }
+        : {}),
     }
 
     // Audit log for successful login
@@ -217,6 +244,32 @@ const handleVerifyOTP = async (req, res) => {
 
 const updateUserStatus = async (req, res, next) => {
   try {
+    // Only Super Admin enables / disables an Accounts User (they see every
+    // company's payouts and store payments).
+    const [actor, target] = await Promise.all([
+      users.findById(req.userId).select('role companyId assignedCompanies'),
+      users.findById(req.body.id).select('role companyId'),
+    ])
+    if (target?.role === 'Accounts User' && actor?.role !== 'Super Admin') {
+      return res.status(403).json({
+        message: 'Only Super Admin can create, change or assign the Accounts User role',
+      })
+    }
+    // Super Admin and Sub Admin accounts are managed by Super Admin only.
+    if (
+      ['Super Admin', 'Sub Admin'].includes(target?.role) &&
+      actor?.role !== 'Super Admin'
+    ) {
+      return res.status(403).json({
+        message: 'Only Super Admin can create, change or assign the Sub Admin role',
+      })
+    }
+    // Sub Admin: users of the assigned companies only.
+    if (isSubAdmin(actor) && !canAccessCompany(actor, target?.companyId)) {
+      return res.status(403).json({
+        message: 'You can only manage users of the companies assigned to you',
+      })
+    }
     await users.findByIdAndUpdate(
       { _id: req.body.id },
       { status: req.body.status },
@@ -391,13 +444,17 @@ const refreshTokenHandler = async (req, res) => {
       })
     })
 
-    const user = await users.findById(decoded.userId).select('refreshToken refreshTokenExpiry tokenVersion role')
+    const user = await users.findById(decoded.userId).select('refreshToken refreshTokenExpiry tokenVersion role status')
 
     if (!user) {
       return res.status(401).json({
         success: false,
         message: 'User not found',
       })
+    }
+
+    if (isInactiveUser(user)) {
+      return res.status(403).json(inactiveAccountBody())
     }
 
     if (user.refreshToken !== token) {

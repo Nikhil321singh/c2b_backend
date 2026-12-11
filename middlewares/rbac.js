@@ -4,6 +4,7 @@ import { safeLog } from '../utils/piiMasking.js'
 // Role hierarchy definition
 export const ROLES = {
   SUPER_ADMIN: 'Super Admin',
+  SUB_ADMIN: 'Sub Admin',
   COMPANY_ADMIN: 'Company Admin',
   LOGISTICS_ADMIN: 'Logistics Admin',
   STORE_ADMIN: 'Store Admin',
@@ -22,6 +23,10 @@ const MESSAGES = {
   ACCOUNT_DISABLED: 'Account is disabled',
   CANNOT_MODIFY_SUPERADMIN: 'Cannot modify super admin accounts',
   CANNOT_ASSIGN_SUPERADMIN: 'Cannot assign super admin role',
+  CANNOT_MANAGE_ACCOUNTS_USER:
+    'Only Super Admin can create, change or assign the Accounts User role',
+  CANNOT_MANAGE_SUB_ADMIN:
+    'Only Super Admin can create, change or assign the Sub Admin role',
   CANNOT_ASSIGN_HIGHER_ROLE:
     'Cannot assign role equal to or higher than your own',
   RBAC_ERROR: 'Error checking permissions',
@@ -384,6 +389,16 @@ const canModifyTargetUser = (currentUserRole, targetUserRole) => {
   return targetUserRole !== ROLES.SUPER_ADMIN
 }
 
+// An Accounts User sees every company's payouts and store payments, so only
+// Super Admin may create one, edit one or give someone that role.
+export const canManageAccountsUser = (currentUserRole, role) =>
+  currentUserRole === ROLES.SUPER_ADMIN || role !== ROLES.ACCOUNTS_USER
+
+// A Sub Admin acts like Super Admin inside their companies, so only Super
+// Admin may create one, change one or give someone that role.
+export const canManageSubAdmin = (currentUserRole, role) =>
+  currentUserRole === ROLES.SUPER_ADMIN || role !== ROLES.SUB_ADMIN
+
 // Helper to check role assignment permission
 const canAssignRole = (
   currentUserRole,
@@ -413,6 +428,7 @@ const ROLE_HIERARCHY = [
   ROLES.MANAGER,
   ROLES.ADMIN_MANAGER,
   ROLES.COMPANY_ADMIN,
+  ROLES.SUB_ADMIN,
   ROLES.SUPER_ADMIN,
 ]
 
@@ -429,6 +445,12 @@ const validateTargetUserModification = async (
   if (targetUser && !canModifyTargetUser(currentUserRole, targetUser.role)) {
     return 'CANNOT_MODIFY_SUPERADMIN'
   }
+  if (targetUser && !canManageAccountsUser(currentUserRole, targetUser.role)) {
+    return 'CANNOT_MANAGE_ACCOUNTS_USER'
+  }
+  if (targetUser && !canManageSubAdmin(currentUserRole, targetUser.role)) {
+    return 'CANNOT_MANAGE_SUB_ADMIN'
+  }
 
   return null
 }
@@ -441,6 +463,12 @@ const validateRoleAssignment = async (
 ) => {
   if (!requestedRole) {
     return null
+  }
+  if (!canManageAccountsUser(currentUserRole, requestedRole)) {
+    return 'CANNOT_MANAGE_ACCOUNTS_USER'
+  }
+  if (!canManageSubAdmin(currentUserRole, requestedRole)) {
+    return 'CANNOT_MANAGE_SUB_ADMIN'
   }
 
   const currentUserRoleLevel = ROLE_HIERARCHY.indexOf(currentUserRole)

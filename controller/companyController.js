@@ -1,6 +1,13 @@
 import companyModel from '../models/companyModel.js'
 import BonusSlabConfig from '../models/BonusSlabConfig.js'
 import { safeLog } from '../utils/piiMasking.js'
+import {
+  compareUpdate,
+  lastChangeOf,
+  readChangeMeta,
+  recordChange,
+  stripChangeMeta,
+} from '../utils/changeAudit.js'
 import csv from '../controller/questionnaireController.js'
 import s3Controller from '../controller/s3.controller.js'
 import {
@@ -9,6 +16,12 @@ import {
   generateCompanyCode,
 } from '../utils/validationUtils.js'
 import { ROLES } from '../middlewares/rbac.js'
+import UsersModel from '../models/UsersModel.js'
+import {
+  canAccessCompany,
+  companyIdsOf,
+  isSubAdmin,
+} from '../utils/companyAccess.js'
 import {
   decryptPIIFieldsArray,
   PII_FIELDS_TO_ENCRYPT,
@@ -147,10 +160,22 @@ const handleDocumentUploads = async (body, files, existingDocuments) => {
   }
 }
 
+// Super Admin, or a Sub Admin for one of their assigned companies.
+const canConfigureCompany = (req, companyId) =>
+  req.userRole === ROLES.SUPER_ADMIN ||
+  (isSubAdmin(req.scopeUser) && canAccessCompany(req.scopeUser, companyId))
+
 const create = async (req, res) => {
   const userId = req.userId
 
   try {
+    // Companies are shared by everyone: only Super Admin adds them.
+    if (isSubAdmin(req.scopeUser)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only Super Admin can create or delete companies',
+      })
+    }
     // Validate company data
     const validation = validateCompanyRegistration(req.body)
     if (!validation.valid) {
@@ -228,28 +253,53 @@ const create = async (req, res) => {
   }
 }
 
+// Fields set by the system, never taken from the edit form.
+const COMPANY_SYSTEM_FIELDS = [
+  '_id',
+  'id',
+  'createdBy',
+  'updatedBy',
+  'createdAt',
+  'updatedAt',
+  'companyCode', // auto-generated
+  'lastChange',
+  '__v',
+]
+
+const actorOf = (req) => ({
+  _id: req.userId,
+  role: req.userRole,
+  name: req.scopeUser?.name,
+})
+
 const update = async (req, res) => {
-  const userId = req.userId
-  req.body.updatedBy = userId
-  delete req.body.createdBy
-  delete req.body.companyCode // Prevent changing auto-generated code
+  const companyId = req.body._id || req.body.id
 
   try {
-    const exists = await companyModel.findById(req.body._id || req.body.id)
+    const exists = await companyModel.findById(companyId)
 
     if (!exists) {
       return res.status(404).json({ success: false, message: 'Company not found' })
     }
 
     // Check company scoping - only SuperAdmin can update other companies
-    if (
-      req.userRole !== ROLES.SUPER_ADMIN &&
-      exists._id.toString() !== req.userCompanyId.toString()
-    ) {
+    // (Sub Admin: any of the assigned companies)
+    const sameCompany = isSubAdmin(req.scopeUser)
+      ? canAccessCompany(req.scopeUser, exists._id)
+      : exists._id.toString() === req.userCompanyId.toString()
+    if (req.userRole !== ROLES.SUPER_ADMIN && !sameCompany) {
       return res
         .status(403)
         .json({ success: false, message: 'Forbidden: Cannot update another company' })
     }
+
+    // Every company edit carries a reason; the effective date is today.
+    const meta = readChangeMeta(req.body)
+    if (meta.error) {
+      return res.status(422).json({ success: false, message: meta.error })
+    }
+    stripChangeMeta(req.body)
+    COMPANY_SYSTEM_FIELDS.forEach((field) => delete req.body[field])
 
     // Handle email configuration
     if (handleEmailConfiguration(req.body, res) === null) {
@@ -265,7 +315,7 @@ const update = async (req, res) => {
     }
     if (
       (buybackSettings !== undefined || storePaymentSettings !== undefined) &&
-      req.userRole !== ROLES.SUPER_ADMIN
+      !canConfigureCompany(req, exists._id)
     ) {
       return res.status(403).json({
         success: false,
@@ -274,14 +324,49 @@ const update = async (req, res) => {
       })
     }
 
-    // Handle document uploads
-    await handleDocumentUploads(req.body, req.files, exists.attachedDocuments)
+    const before = typeof exists.toObject === 'function' ? exists.toObject() : { ...exists }
 
-    const result = await companyModel.findByIdAndUpdate(
-      req.body._id || req.body.id,
-      req.body,
+    // Handle document uploads
+    await handleDocumentUploads(req.body, req.files, before.attachedDocuments)
+
+    const changes = await compareUpdate(companyModel, before, req.body)
+    if (!changes.length) {
+      return res.status(200).json({ message: 'No changes to save', result: before })
+    }
+
+    const changedFields = new Set(changes.map((change) => change.field))
+    const set = Object.fromEntries(
+      Object.entries(req.body).filter(([field]) => changedFields.has(field)),
+    )
+    set.updatedBy = req.userId
+    set.lastChange = lastChangeOf(meta, actorOf(req), changes)
+
+    // Saved only if nobody changed the company since it was read.
+    const filter = { _id: exists._id }
+    if (before.updatedAt) {
+      filter.updatedAt = before.updatedAt
+    }
+    const result = await companyModel.findOneAndUpdate(
+      filter,
+      { $set: set },
       { new: true, runValidators: true },
     )
+    if (!result) {
+      return res.status(409).json({
+        success: false,
+        message: 'This company was changed by someone else. Please reload and try again.',
+      })
+    }
+
+    await recordChange({
+      entityType: 'company',
+      entityId: exists._id,
+      changes,
+      meta,
+      actor: actorOf(req),
+      companyIds: [exists._id],
+      req,
+    })
 
     return res.status(200).json({
       message: 'Company updated successfully',
@@ -295,6 +380,12 @@ const update = async (req, res) => {
 
 const deleteById = async (req, res) => {
   try {
+    if (isSubAdmin(req.scopeUser)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only Super Admin can create or delete companies',
+      })
+    }
     const result = await companyModel.findByIdAndDelete({
       _id: req.query._id || req.query.id,
     })
@@ -306,6 +397,12 @@ const deleteById = async (req, res) => {
 
 const findById = async (req, res) => {
   try {
+    const requestedId = req.query._id || req.query.id
+    if (isSubAdmin(req.scopeUser) && !canAccessCompany(req.scopeUser, requestedId)) {
+      return res
+        .status(403)
+        .json({ success: false, message: 'Forbidden: Cannot view another company' })
+    }
     const result = await companyModel.findById({
       _id: req.query._id || req.query.id,
     })
@@ -325,6 +422,9 @@ const findById = async (req, res) => {
     return res.status(500).json({ success: false, message: error.message })
   }
 }
+
+const loadActor = (userId) =>
+  UsersModel.findById(userId).select('role companyId assignedCompanies').lean()
 
 const getPricingStatus = (config) => {
   if (!config.isEnabled) {
@@ -375,7 +475,9 @@ const findAll = async (req, res) => {
     const page = parseInt(req.query.page) || 0
     const query = {}
 
-    if (req.userRole !== ROLES.SUPER_ADMIN) {
+    if (isSubAdmin(req.scopeUser)) {
+      query._id = { $in: companyIdsOf(req.scopeUser) }
+    } else if (req.userRole !== ROLES.SUPER_ADMIN) {
       query._id = req.userCompanyId
     }
 
@@ -395,9 +497,17 @@ const findAll = async (req, res) => {
       query.status = req.query.status
     }
 
-    const pricingFilter = await buildPricingStatusFilter(req.query.pricing_status, query._id)
-    if (pricingFilter) {
-      query._id = pricingFilter
+    if (query._id && query._id.$in) {
+      // Sub Admin: a pricing filter narrows the assigned list further.
+      const pricingFilter = await buildPricingStatusFilter(req.query.pricing_status, null)
+      if (pricingFilter) {
+        query.$and = [{ _id: pricingFilter }]
+      }
+    } else {
+      const pricingFilter = await buildPricingStatusFilter(req.query.pricing_status, query._id)
+      if (pricingFilter) {
+        query._id = pricingFilter
+      }
     }
 
     const result = await companyModel
@@ -447,6 +557,15 @@ const bulkToggleAadharVerification = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid request. Please try again.' })
     }
 
+    // Sub Admin: only the assigned companies.
+    const actor = await loadActor(req.userId)
+    if (isSubAdmin(actor) && !companyIds.every((id) => canAccessCompany(actor, id))) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only update the companies assigned to you',
+      })
+    }
+
     const result = await companyModel.updateMany(
       { _id: { $in: companyIds } },
       {
@@ -473,7 +592,8 @@ const bulkToggleBuybackPayout = async (req, res) => {
   try {
     const { companyIds, enabled } = req.body
 
-    if (req.user?.role !== ROLES.SUPER_ADMIN) {
+    const actor = await loadActor(req.userId)
+    if (actor?.role !== ROLES.SUPER_ADMIN && !isSubAdmin(actor)) {
       return res.status(403).json({
         success: false,
         message: 'Only the Super Admin can enable or disable company payouts',
@@ -482,6 +602,14 @@ const bulkToggleBuybackPayout = async (req, res) => {
 
     if (!companyIds || !Array.isArray(companyIds) || companyIds.length === 0) {
       return res.status(400).json({ success: false, message: 'Please select at least one company to update' })
+    }
+
+    // Sub Admin: only the assigned companies.
+    if (isSubAdmin(actor) && !companyIds.every((id) => canAccessCompany(actor, id))) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only update the companies assigned to you',
+      })
     }
 
     if (typeof enabled !== 'boolean') {
@@ -512,6 +640,12 @@ const bulkToggleBuybackPayout = async (req, res) => {
 
 const uploadData = async (req, res) => {
   try {
+    if (isSubAdmin(req.scopeUser)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only Super Admin can create or delete companies',
+      })
+    }
     const updated = []
     const inserted = []
     const data = csv.convertCsvToJson(req.file.buffer.toString().split('\n'))

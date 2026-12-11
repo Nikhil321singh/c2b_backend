@@ -9,6 +9,8 @@ const ROLE_ADMIN_MANAGER = 'Admin Manager'
 // own company (list, approve / reject, pay, send to logistics). The company
 // check in access.js keeps them out of other companies.
 const ROLE_ACCOUNTS_USER = 'Accounts User'
+// Sub Admin: Super Admin's powers, but only for the assigned companies.
+const ROLE_SUB_ADMIN = 'Sub Admin'
 
 // HSBC payout mode: after Sell the lead waits for the customer to confirm
 // their UPI ID or bank details and is NOT sold yet. It becomes sold, with
@@ -17,12 +19,17 @@ export const LEAD_WAITING_FOR_CUSTOMER_STATUS = 'Waiting for customer'
 export const LEAD_PAYMENT_PENDING_STATUS = 'Payment Pending'
 const ADMIN_ROLES = new Set([
   ROLE_SUPER_ADMIN,
+  ROLE_SUB_ADMIN,
   ROLE_COMPANY_ADMIN,
   ROLE_ADMIN_MANAGER,
   ROLE_ACCOUNTS_USER,
 ])
+// Roles that work on customer payouts of every company and store (no company
+// limit): Super Admin and, by business decision, Accounts User.
+const ALL_COMPANY_ROLES = new Set([ROLE_SUPER_ADMIN, ROLE_ACCOUNTS_USER])
 const APPROVER_ROLES = new Set([
   ROLE_SUPER_ADMIN,
+  ROLE_SUB_ADMIN,
   ROLE_COMPANY_ADMIN,
   ROLE_MANAGER,
   ROLE_ADMIN_MANAGER,
@@ -227,6 +234,8 @@ export {
   ROLE_ACCOUNTS_USER,
   ADMIN_ROLES,
   APPROVER_ROLES,
+  ALL_COMPANY_ROLES,
+  ROLE_SUB_ADMIN,
   UPI_VPA_PATTERN,
   SUPPORTED_HSBC_MODES,
   TOKEN_BYTES,

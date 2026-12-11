@@ -24,6 +24,18 @@ const ROLE_PERMISSIONS = {
     canViewAadhaarDocuments: true,
     canViewPANDocuments: true,
   },
+  [ROLES.SUB_ADMIN]: {
+    canViewFullAadhaar: true,
+    canViewFullPhone: true,
+    canViewFullEmail: true,
+    canViewFullIMEI: true,
+    canViewFullPAN: true,
+    canViewFullGST: true,
+    canViewFullName: true,
+    canViewFullAddress: true,
+    canViewAadhaarDocuments: true,
+    canViewPANDocuments: true,
+  },
   [ROLES.ADMIN_MANAGER]: {
     canViewFullAadhaar: true,
     canViewFullPhone: true,

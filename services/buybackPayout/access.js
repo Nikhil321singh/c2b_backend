@@ -1,16 +1,17 @@
 import UsersModel from '../../models/UsersModel.js'
+import { canAccessCompany } from '../../utils/companyAccess.js'
 import {
   PayoutBusinessError,
   ADMIN_ROLES,
   APPROVER_ROLES,
-  ROLE_SUPER_ADMIN,
+  ALL_COMPANY_ROLES,
   ROLE_MANAGER,
   ROLE_ADMIN_MANAGER,
 } from './validation.js'
 
 const loadActor = async (actorId) => {
   const actor = await UsersModel.findById(actorId)
-    .select('role companyId storeId assignedStores')
+    .select('role companyId storeId assignedStores assignedCompanies')
     .lean()
   if (!actor) {
     throw new PayoutBusinessError('User not found', 401)
@@ -20,10 +21,10 @@ const loadActor = async (actorId) => {
 
 const assertPayoutAccess = async (payout, actorId, options = {}) => {
   const actor = await loadActor(actorId)
-  if (actor.role !== ROLE_SUPER_ADMIN) {
-    if (String(actor.companyId) !== String(payout.companyId)) {
-      throw new PayoutBusinessError('Access denied', 403)
-    }
+  // Super Admin and Accounts User may act on any company's payouts; a Sub
+  // Admin on the assigned companies' payouts; everyone else on their own.
+  if (!ALL_COMPANY_ROLES.has(actor.role) && !canAccessCompany(actor, payout.companyId)) {
+    throw new PayoutBusinessError('Access denied', 403)
   }
   if (options.approver && !APPROVER_ROLES.has(actor.role)) {
     throw new PayoutBusinessError('Payout approval permission required', 403)

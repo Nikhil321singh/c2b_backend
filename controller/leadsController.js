@@ -1,4 +1,10 @@
 import mongoose from 'mongoose'
+import {
+  canAccessCompany,
+  companyFilterValue,
+  companyIdsOf,
+  isSubAdmin,
+} from '../utils/companyAccess.js'
 import leads from '../models/leadsModel.js'
 import { CORE2 } from '../const.js'
 import condtionCodesWatch from '../models/conditionCodesWatchModel.js'
@@ -50,7 +56,7 @@ const handleForbidden = (res, message = 'Forbidden: User not found.') => {
 // Helper to get and validate logged-in user
 const getLoggedInUser = (userId) => {
   return UsersModel.findById(userId).select(
-    'role storeId companyId assignedStores',
+    'role storeId companyId assignedStores assignedCompanies',
   )
 }
 
@@ -76,7 +82,17 @@ const createLookupStage = (
 
 const userDocPipe = [
   ...createLookupStage('users', 'userId', '_id', 'userId'),
-  ...createLookupStage('companies', 'userId.companyId', '_id', 'companyInfo'),
+  // The lead's own company (a user who moved later keeps old leads with the
+  // old company); older leads without one use the user's company.
+  {
+    $lookup: {
+      from: 'companies',
+      let: { companyId: { $ifNull: ['$companyId', '$userId.companyId'] } },
+      pipeline: [{ $match: { $expr: { $eq: ['$_id', '$$companyId'] } } }],
+      as: 'companyInfo',
+    },
+  },
+  { $unwind: { path: '$companyInfo', preserveNullAndEmptyArrays: true } },
   ...createLookupStage('documents', 'documentId', '_id', 'documentId'),
 ]
 
@@ -245,6 +261,25 @@ const applyStoreScoping = (loggedInUser, isSuperAdmin) => {
 
 // Helper to validate and apply company scoping
 const applyCompanyScoping = (companyId, loggedInUser, isSuperAdmin) => {
+  // Sub Admin: one of the assigned companies, or all of them.
+  if (isSubAdmin(loggedInUser)) {
+    if (!companyId) {
+      return { companyAdminCompanyId: companyIdsOf(loggedInUser) }
+    }
+    if (!mongoose.Types.ObjectId.isValid(companyId)) {
+      return { error: { status: 400, message: 'Invalid companyId format' } }
+    }
+    if (!canAccessCompany(loggedInUser, companyId)) {
+      return {
+        error: {
+          status: 403,
+          message: 'Forbidden: Cannot access prospects from another company',
+        },
+      }
+    }
+    return { companyAdminCompanyId: companyId }
+  }
+
   if (!companyId && !isSuperAdmin && loggedInUser.companyId) {
     // Auto-apply company filter for non-Super Admins
     return { companyAdminCompanyId: loggedInUser.companyId.toString() }
@@ -371,15 +406,16 @@ const buildAggregationPipeline = async (config) => {
   })
 
   if (companyAdminCompanyId) {
+    // One company (string) or a Sub Admin's assigned companies (array).
+    const companyIds = [].concat(companyAdminCompanyId).map(
+      (companyId) => new mongoose.Types.ObjectId(companyId),
+    )
     pipeline.push({
       $match: {
         $or: [
-          { companyId: new mongoose.Types.ObjectId(companyAdminCompanyId) },
-          {
-            'userId.companyId': new mongoose.Types.ObjectId(
-              companyAdminCompanyId,
-            ),
-          },
+          { companyId: { $in: companyIds } },
+          // Older leads saved without a company: the user's company.
+          { companyId: null, 'userId.companyId': { $in: companyIds } },
         ],
       },
     })
@@ -830,7 +866,21 @@ const calculatePriceAdmin = async (req, res) => {
 }
 
 // ---- LIFECYCLE REPORT HELPERS ---- //
-const LIFECYCLE_STORE_FIELD = 'user.storeId'
+// Lifecycle rows belong to the lead's company and store; the user's are used
+// only for older leads saved without them (a user who moved later must not
+// take old leads along).
+const leadFirstMatch = (field, value) => ({
+  $match: {
+    $or: [
+      { [`lead.${field}`]: value },
+      { [`lead.${field}`]: null, [`user.${field}`]: value },
+    ],
+  },
+})
+const lifecycleStoreFilter = (store) =>
+  buildStoreFilter(store, 'storeId').map((stage) =>
+    leadFirstMatch('storeId', stage.$match.storeId),
+  )
 
 // Helper to apply role-based store scoping with company scoping
 const applyStoreAndCompanyScopingToLifecycle = (
@@ -840,23 +890,31 @@ const applyStoreAndCompanyScopingToLifecycle = (
   loggedInUser,
   store,
 ) => {
+  // Sub Admin: always limited to the assigned companies (checked first, so a
+  // store from another company cannot widen it).
+  if (isSubAdmin(loggedInUser)) {
+    pipeline.push(leadFirstMatch('companyId', companyFilterValue(loggedInUser)))
+    if (store) {
+      pipeline.push(...lifecycleStoreFilter(store))
+    }
+    return
+  }
+
   if (!isSuperAdmin && !isCompanyAdmin && store) {
-    pipeline.push(...buildStoreFilter(store, LIFECYCLE_STORE_FIELD))
+    pipeline.push(...lifecycleStoreFilter(store))
     return
   }
 
   if (isCompanyAdmin && loggedInUser.companyId) {
-    pipeline.push({
-      $match: { 'user.companyId': loggedInUser.companyId },
-    })
+    pipeline.push(leadFirstMatch('companyId', loggedInUser.companyId))
     if (store) {
-      pipeline.push(...buildStoreFilter(store, LIFECYCLE_STORE_FIELD))
+      pipeline.push(...lifecycleStoreFilter(store))
     }
     return
   }
 
   if (isSuperAdmin && store) {
-    pipeline.push(...buildStoreFilter(store, LIFECYCLE_STORE_FIELD))
+    pipeline.push(...lifecycleStoreFilter(store))
   }
 }
 

@@ -3,11 +3,21 @@ import leads from '../../models/leadsModel.js'
 import { sendPayoutSuccessNotification } from '../payoutNotificationService.js'
 import { decryptPII } from '../../utils/kmsEncryption.js'
 import { safeLog } from '../../utils/piiMasking.js'
+import { autoSendPayoutToLogistics } from './logistics.js'
 import { PayoutBusinessError, classifyBankEnquiryFailure } from './validation.js'
+import { settleForStatus } from '../payoutLimit/core.js'
 
 const PAYMENT_SUCCESS_MESSAGE = 'Payment completed successfully.'
 
-const syncLeadStatus = (payout) =>
+// Mirrors the payout status on the lead and, when the store has an HSBC
+// payout limit, marks the payout's part of it as used or gives it back.
+const syncLeadStatus = async (payout) => {
+  const result = await updateLeadPayoutStatus(payout)
+  await settleForStatus(payout)
+  return result
+}
+
+const updateLeadPayoutStatus = (payout) =>
   leads.findByIdAndUpdate(payout.leadId, {
     payoutStatus: payout.status,
     ...(payout.status === PAYOUT_STATUS.SUCCESS
@@ -173,6 +183,9 @@ const completeReceipt = async (payout) => {
   if (payout.status !== PAYOUT_STATUS.SUCCESS) {
     return
   }
+  // The device goes to logistics as soon as the customer is paid, before the
+  // receipt step (which may fail or wait, e.g. on email). Never throws.
+  await autoSendPayoutToLogistics(payout)
   if (payout.receiptState === 'COMPLETED') {
     await sendSuccessNotification(payout)
     return

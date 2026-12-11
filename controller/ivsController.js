@@ -2,22 +2,29 @@ import Joi from 'joi'
 import { safeLog } from '../utils/piiMasking.js'
 import { auditLog } from '../middlewares/logSanitization.js'
 import ImeiVerificationLog from '../models/ImeiVerificationLog.js'
-import { verifyImeiWithIvs, IVS_STATUS } from '../utils/ivsService.js'
+import { verifyImeiWithIvs, isValidImeiLuhn, IVS_STATUS } from '../utils/ivsService.js'
+
+const luhnCheck = (value, helpers) =>
+  isValidImeiLuhn(value) ? value : helpers.error('imei.luhn')
 
 const verifyImeiSchema = Joi.object({
   imei1: Joi.string()
     .pattern(/^\d{15}$/)
     .required()
+    .custom(luhnCheck)
     .messages({
       'string.pattern.base': 'IMEI 1 must be exactly 15 numeric digits',
       'any.required': 'IMEI 1 is required',
+      'imei.luhn': 'IMEI 1 is invalid. Please check the number and try again',
     }),
   imei2: Joi.string()
     .pattern(/^\d{15}$/)
     .optional()
     .allow(null, '')
+    .custom(luhnCheck)
     .messages({
       'string.pattern.base': 'IMEI 2 must be exactly 15 numeric digits',
+      'imei.luhn': 'IMEI 2 is invalid. Please check the number and try again',
     }),
   deviceModel: Joi.string().max(200).optional().allow(null, ''),
   storeId: Joi.string().optional().allow(null, ''),
@@ -38,6 +45,7 @@ function buildVerificationResult(imeiResult, imei1, imei2) {
     allowTransaction: isClean,
     verifiedAt: imeiResult.verifiedAt,
     referenceId: imeiResult.referenceId,
+    fromCache: Boolean(imeiResult.imei1CachedFrom || imeiResult.imei2CachedFrom),
     message: imeiResult.message,
   }
 }
@@ -55,6 +63,8 @@ async function logVerification(req, imeiResult, imei1, imei2, deviceModel, store
       imei2Status: imeiResult.imei2Status || null,
       allowTransaction: imeiResult.allowTransaction,
       referenceId: imeiResult.referenceId,
+      imei1CachedFrom: imeiResult.imei1CachedFrom || null,
+      imei2CachedFrom: imeiResult.imei2CachedFrom || null,
       ivsRawResponse: imeiResult.rawResponse,
       verifiedAt: new Date(imeiResult.verifiedAt),
     })
@@ -84,8 +94,6 @@ async function logVerification(req, imeiResult, imei1, imei2, deviceModel, store
 export async function verifyImei(req, res) {
   const startTime = Date.now()
 
-  console.log('[IVS_DEBUG] Incoming request body:', JSON.stringify(req.body, null, 2))
-
   try {
     const { error, value } = verifyImeiSchema.validate(req.body, {
       abortEarly: false,
@@ -96,7 +104,7 @@ export async function verifyImei(req, res) {
       const errorMessages = error.details.map((d) => d.message)
       return res.status(400).json({
         success: false,
-        message: 'Validation failed',
+        message: 'The IMEI number entered is not valid. Please check the number and try again.',
         errors: errorMessages,
       })
     }

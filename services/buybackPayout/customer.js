@@ -21,6 +21,7 @@ import {
   ROLE_MANAGER,
   ROLE_ADMIN_MANAGER,
   ROLE_ACCOUNTS_USER,
+  ROLE_SUB_ADMIN,
   LEAD_PAYMENT_PENDING_STATUS,
 } from './validation.js'
 import { syncLeadStatus } from './processing.js'
@@ -59,11 +60,14 @@ const notifyPayoutApprovers = async (payout) => {
   const approvers = await UsersModel.find({
     status: true,
     $or: [
-      { role: ROLE_SUPER_ADMIN },
+      // Super Admin and Accounts User approve payouts of every company.
+      { role: { $in: [ROLE_SUPER_ADMIN, ROLE_ACCOUNTS_USER] } },
       {
-        role: { $in: [ROLE_COMPANY_ADMIN, ROLE_ACCOUNTS_USER] },
+        role: ROLE_COMPANY_ADMIN,
         companyId: payout.companyId,
       },
+      // Sub Admin: payouts of the assigned companies.
+      { role: ROLE_SUB_ADMIN, assignedCompanies: payout.companyId },
       {
         role: { $in: [ROLE_MANAGER, ROLE_ADMIN_MANAGER] },
         companyId: payout.companyId,

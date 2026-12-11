@@ -142,13 +142,21 @@ const buildEarlyMatch = (user, req, extra = {}) => {
     storeId: { $exists: true, $ne: null },
   }
 
+  // Sub Admin: always the assigned companies' stores (an empty list matches
+  // nothing).
+  if (user.role === ROLES.SUB_ADMIN) {
+    earlyMatch.storeId = {
+      $in: (req.companyStoreIds || []).map((id) => new mongoose.Types.ObjectId(id)),
+    }
+  }
+
   if (user.role === ROLES.COMPANY_ADMIN && req.companyStoreIds?.length) {
     earlyMatch.storeId = {
       $in: req.companyStoreIds.map((id) => new mongoose.Types.ObjectId(id)),
     }
   }
 
-  if (user.role === ROLES.SUPER_ADMIN) {
+  if (user.role === ROLES.SUPER_ADMIN || user.role === ROLES.SUB_ADMIN) {
     const { region, storeName } = req.query
 
     if (!region && !storeName && !extra.search) {
@@ -217,7 +225,10 @@ const buildMatchConditions = (user, req) => {
     return conditions.length > 0 ? { $and: conditions } : {}
   }
 
-  if (user.role === ROLES.COMPANY_ADMIN && req.companyStoreIds) {
+  if (
+    (user.role === ROLES.COMPANY_ADMIN && req.companyStoreIds) ||
+    user.role === ROLES.SUB_ADMIN
+  ) {
     conditions.push({
       'storeData._id': {
         $in: req.companyStoreIds.map((id) => new mongoose.Types.ObjectId(id)),

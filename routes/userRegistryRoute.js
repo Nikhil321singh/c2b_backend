@@ -47,20 +47,20 @@ userRegistryRoute
     '/all',
     verifyToken,
     companyScopingMiddleware,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
     userRegistryController.userList,
   )
   .get(
     '/search',
     verifyToken,
     companyScopingMiddleware,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
     userRegistryController.userSearch,
   )
   .post(
     '/register',
     verifyToken,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
     encryptRequestPII,
     userRegistryController.createUser,
   )
@@ -69,7 +69,7 @@ userRegistryRoute
   .put(
     '/update',
     verifyToken,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
     preventPrivilegeEscalation,
     encryptRequestPII,
     userRegistryController.editUser,
@@ -77,14 +77,14 @@ userRegistryRoute
   .delete(
     '/delete',
     verifyToken,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
     userRegistryController.deleteUser,
   )
   .post(
     '/bulk-upload',
     verifyToken,
     companyScopingMiddleware,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
     upload.single('file'),
     userRegistryController.bulkUploadUsers,
   )
@@ -92,20 +92,20 @@ userRegistryRoute
     '/bulk-upload/history',
     verifyToken,
     companyScopingMiddleware,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
     userRegistryController.getUploadHistory,
   )
   .get(
     '/bulk-upload/history/:uploadId',
     verifyToken,
     companyScopingMiddleware,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER, ROLES.COMPANY_ADMIN]),
     userRegistryController.getUploadLogDetails,
   )
   .post(
     '/assign-stores',
     verifyToken,
-    checkRole([ROLES.SUPER_ADMIN, ROLES.ADMIN_MANAGER]),
+    checkRole([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.ADMIN_MANAGER]),
     userRegistryController.assignStores,
   )
 

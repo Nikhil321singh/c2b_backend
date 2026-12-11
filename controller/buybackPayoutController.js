@@ -8,6 +8,7 @@ import {
   refreshPayoutStatus,
   getPayoutForUser,
   listPayoutsForUser,
+  getPayoutFilterOptions,
   resendPayoutLink,
   assignPayoutToLogistics,
 } from '../services/buybackPayoutService.js'
@@ -122,6 +123,16 @@ const list = async (req, res) => {
       actorId: req.userId,
       query: req.query,
     })
+    return res.json({ success: true, data })
+  } catch (error) {
+    return sendError(res, error)
+  }
+}
+
+const filterOptions = async (req, res) => {
+  try {
+    disablePaymentStateCaching(res)
+    const data = await getPayoutFilterOptions({ actorId: req.userId })
     return res.json({ success: true, data })
   } catch (error) {
     return sendError(res, error)
@@ -255,6 +266,7 @@ export default {
   customerSubmitVpa,
   customerSubmitBankDetails,
   list,
+  filterOptions,
   findById,
   decideApproval,
   pay,

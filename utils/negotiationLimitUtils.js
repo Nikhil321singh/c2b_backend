@@ -1,7 +1,7 @@
 import companyModel from '../models/companyModel.js'
 
 // Maximum negotiation amount allowed for every company.
-export const DEFAULT_NEGOTIATION_LIMIT = 2000
+export const DEFAULT_NEGOTIATION_LIMIT = 1000
 
 // Optional per-company overrides (companyCode -> limit).
 const NEGOTIATION_LIMITS = {}

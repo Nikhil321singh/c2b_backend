@@ -808,9 +808,14 @@ const itemPurchased = async (req, res) => {
     return response
   } catch (error) {
     safeLog.error('Error in itemPurchased:', error)
+    // Store payout limit blocked the sale: also send the code and figures so
+    // the screen can offer "Request more limit".
+    const limitDetails = error?.errorCode
+      ? { errorCode: error.errorCode, payoutLimit: error.payoutLimit }
+      : {}
     return res
       .status(getErrorStatusCode(error))
-      .json({ message: error.message })
+      .json({ message: error.message, ...limitDetails })
   }
 }
 

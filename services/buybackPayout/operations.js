@@ -3,6 +3,7 @@ import mongoose from 'mongoose'
 import BuybackPayout, { PAYOUT_STATUS } from '../../models/buybackPayoutModel.js'
 import leads from '../../models/leadsModel.js'
 import storeModel from '../../models/storeModel.js'
+import companyModel from '../../models/companyModel.js'
 import UsersModel from '../../models/UsersModel.js'
 import { decryptPII } from '../../utils/kmsEncryption.js'
 import { safeLog } from '../../utils/piiMasking.js'
@@ -39,7 +40,8 @@ import {
   isNeftPayout,
   isBankTransferPayout,
   ADMIN_ROLES,
-  ROLE_SUPER_ADMIN,
+  ALL_COMPANY_ROLES,
+  ROLE_SUB_ADMIN,
   ROLE_MANAGER,
   validateApprovalDecision,
 } from './validation.js'
@@ -55,7 +57,21 @@ import {
   handleStatusEnquiryFailure,
 } from './processing.js'
 import { expireAwaitingPayoutIfNeeded } from './customer.js'
+import {
+  assertLimitStillValid,
+  reReserveForRetry,
+  recordSaleReservation,
+  reservationFields,
+  reserveForSale,
+  undoReservation,
+} from '../payoutLimit/core.js'
 import { loadActor, assertPayoutAccess } from './access.js'
+import {
+  attachPayoutLogisticsStatus,
+  applyPayoutLogisticsFilter,
+} from '../logisticsStatusLookup.js'
+import { canAccessCompany, companyFilterValue } from '../../utils/companyAccess.js'
+import { applyCompanyTab, focusCompanyInfo } from '../../utils/companyTab.js'
 
 const PAYOUT_NOT_FOUND_MESSAGE = 'Payout not found'
 
@@ -272,9 +288,15 @@ const enquireBankTransferStatus = async (payout, actorId) => {
   return null
 }
 
-const buildPayoutListFilter = (actor, query, actorId) => {
+// Role scope: which payouts this user may see at all. Filters chosen on the
+// screen are added on top of it and can only narrow it, never widen it.
+const buildPayoutScope = (actor, actorId) => {
   const filter = {}
-  if (actor.role !== ROLE_SUPER_ADMIN) {
+  // Super Admin and Accounts User see every company's payouts; a Sub Admin
+  // the assigned companies' payouts.
+  if (actor.role === ROLE_SUB_ADMIN) {
+    filter.companyId = companyFilterValue(actor)
+  } else if (!ALL_COMPANY_ROLES.has(actor.role)) {
     filter.companyId = actor.companyId
   }
   if (actor.role === ROLE_MANAGER) {
@@ -286,22 +308,123 @@ const buildPayoutListFilter = (actor, query, actorId) => {
   } else if (!ADMIN_ROLES.has(actor.role)) {
     filter.initiatedBy = actorId
   }
-  if (query.status && Object.values(PAYOUT_STATUS).includes(query.status)) {
-    filter.status = query.status
+  return filter
+}
+
+export const APPROVAL_FILTER_VALUES = ['NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED']
+export const LINK_FILTER_VALUES = ['NOT_SENT', 'DELIVERED', 'FAILED']
+const NO_MATCH = { $in: [] }
+const OBJECT_ID_TEXT = /^[a-f\d]{24}$/i
+const DATE_ONLY_TEXT = /^\d{4}-\d{2}-\d{2}$/
+
+// Only a plain 24-hex string counts as an id; objects such as {$ne: ...}
+// from the query string are ignored.
+const queryId = (value) =>
+  typeof value === 'string' && OBJECT_ID_TEXT.test(value.trim())
+    ? value.trim()
+    : null
+
+const queryEnum = (value, allowed) =>
+  typeof value === 'string' && allowed.includes(value) ? value : null
+
+const filterIsSet = (value) =>
+  value !== undefined && value !== null && String(value).trim() !== ''
+
+// A YYYY-MM-DD day in India time: the start of the day for "from" and the
+// last millisecond of the day for "to", so the "to" day is included.
+const parseIndiaDay = (value, endOfDay) => {
+  if (typeof value !== 'string' || !DATE_ONLY_TEXT.test(value.trim())) {
+    return null
   }
-  if (query.storeId && mongoose.isValidObjectId(query.storeId)) {
+  const day = value.trim()
+  // Reject days that do not exist, such as 2026-02-30.
+  const check = new Date(`${day}T00:00:00.000Z`)
+  if (Number.isNaN(check.getTime()) || check.toISOString().slice(0, 10) !== day) {
+    return null
+  }
+  return new Date(`${day}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}+05:30`)
+}
+
+const applyDateRange = (filter, field, fromValue, toValue, label) => {
+  const from = filterIsSet(fromValue) ? parseIndiaDay(fromValue, false) : null
+  const to = filterIsSet(toValue) ? parseIndiaDay(toValue, true) : null
+  if (filterIsSet(fromValue) && !from) {
+    throw new PayoutBusinessError(`${label}: the From date is not valid`, 400)
+  }
+  if (filterIsSet(toValue) && !to) {
+    throw new PayoutBusinessError(`${label}: the To date is not valid`, 400)
+  }
+  if (from && to && from > to) {
+    throw new PayoutBusinessError(
+      `${label}: the From date cannot be after the To date`,
+      400,
+    )
+  }
+  if (from || to) {
+    filter[field] = {
+      ...(from ? { $gte: from } : {}),
+      ...(to ? { $lte: to } : {}),
+    }
+  }
+}
+
+const buildPayoutListFilter = (actor, query, actorId) => {
+  const filter = buildPayoutScope(actor, actorId)
+
+  const status = queryEnum(query.status, Object.values(PAYOUT_STATUS))
+  if (status) {
+    filter.status = status
+  }
+
+  // Company: Super Admin / Accounts User may pick any company. Other roles
+  // are already fixed to their own company; picking another one shows nothing.
+  const companyId = queryId(query.companyId)
+  if (companyId) {
+    if (ALL_COMPANY_ROLES.has(actor.role)) {
+      filter.companyId = companyId
+    } else if (actor.role === ROLE_SUB_ADMIN) {
+      filter.companyId = canAccessCompany(actor, companyId) ? companyId : NO_MATCH
+    } else if (String(actor.companyId) !== companyId) {
+      filter.companyId = NO_MATCH
+    }
+  }
+
+  // Store: a Manager may only pick one of the assigned stores.
+  const storeId = queryId(query.storeId)
+  if (storeId) {
     if (actor.role === ROLE_MANAGER) {
       const allowedStores = [
         actor.storeId,
         ...(actor.assignedStores || []),
       ].map(String)
-      filter.storeId = allowedStores.includes(String(query.storeId))
-        ? query.storeId
-        : { $in: [] }
+      filter.storeId = allowedStores.includes(storeId) ? storeId : NO_MATCH
     } else {
-      filter.storeId = query.storeId
+      filter.storeId = storeId
     }
   }
+
+  const approvalStatus = queryEnum(query.approvalStatus, APPROVAL_FILTER_VALUES)
+  if (approvalStatus) {
+    filter['approval.status'] = approvalStatus
+  }
+
+  const linkState = queryEnum(query.linkState, LINK_FILTER_VALUES)
+  if (linkState) {
+    filter.linkNotificationState = linkState
+  }
+
+  const paidBy = queryId(query.paidBy)
+  if (paidBy) {
+    filter.paymentClaimedBy = paidBy
+  }
+
+  const decidedBy = queryId(query.decidedBy)
+  if (decidedBy) {
+    filter['approval.decidedBy'] = decidedBy
+  }
+
+  applyDateRange(filter, 'createdAt', query.createdFrom, query.createdTo, 'Created date')
+  applyDateRange(filter, 'paidAt', query.paidFrom, query.paidTo, 'Paid-on date')
   return filter
 }
 
@@ -425,6 +548,9 @@ export const findPayoutAwaitingCustomer = (leadId) =>
     status: { $in: CUSTOMER_NOT_SUBMITTED_STATUSES },
   })
 
+// Plain create, kept separate so the payout limit can be given back if it fails.
+const createPayoutRecord = (fields) => BuybackPayout.create(fields)
+
 export const createPayoutForPurchase = async ({
   lead,
   initiatedBy,
@@ -451,29 +577,41 @@ export const createPayoutForPurchase = async ({
     throw new PayoutBusinessError('HSBC payout is not enabled for store')
   }
 
+  // Store HSBC payout limit (when turned on): put the amount aside now, or
+  // stop the sale with a clear message. No limit: nothing happens here.
+  const reservation = await reserveForSale({ storeId: lead.storeId, amount })
+
   const token = crypto.randomBytes(TOKEN_BYTES).toString('base64url')
   const approvalRequired = requiresApproval(settings, amount)
   const expiresAt = new Date(
     Date.now() + settings.customerLinkExpiryMinutes * 60 * 1000,
   )
-  const payout = await BuybackPayout.create({
-    leadId: lead._id,
-    companyId: lead.companyId || lead.userId?.companyId,
-    storeId: lead.storeId,
-    initiatedBy,
-    amount,
-    provider: settings.mode,
-    statusMessage: ['HSBC_IMPS', 'HSBC_NEFT'].includes(settings.mode)
-      ? 'Waiting for the customer to provide bank account details.'
-      : 'Waiting for the customer to provide a UPI ID.',
-    customerLinkTokenHash: tokenHash(token),
-    customerLinkExpiresAt: expiresAt,
-    approval: {
-      required: approvalRequired,
-      threshold: settings.approvalThreshold,
-      status: approvalRequired ? 'PENDING' : 'NOT_REQUIRED',
-    },
-  })
+  let payout
+  try {
+    payout = await createPayoutRecord({
+      leadId: lead._id,
+      companyId: lead.companyId || lead.userId?.companyId,
+      storeId: lead.storeId,
+      initiatedBy,
+      amount,
+      provider: settings.mode,
+      statusMessage: ['HSBC_IMPS', 'HSBC_NEFT'].includes(settings.mode)
+        ? 'Waiting for the customer to provide bank account details.'
+        : 'Waiting for the customer to provide a UPI ID.',
+      customerLinkTokenHash: tokenHash(token),
+      customerLinkExpiresAt: expiresAt,
+      approval: {
+        required: approvalRequired,
+        threshold: settings.approvalThreshold,
+        status: approvalRequired ? 'PENDING' : 'NOT_REQUIRED',
+      },
+      ...reservationFields(reservation),
+    })
+  } catch (error) {
+    await undoReservation(reservation)
+    throw error
+  }
+  await recordSaleReservation(reservation, payout, initiatedBy)
   const notification = {
     delivered: false,
     pendingUserAction: true,
@@ -572,6 +710,8 @@ export const resendPayoutLink = async ({ payoutId, actorId }) => {
   await assertPayoutAccess(payout, actorId, { payer: true })
   await expireAwaitingPayoutIfNeeded(payout)
   assertCanResendPayout(payout)
+  // Store HSBC payout limit: a failed / expired payout takes its amount again.
+  await reReserveForRetry(payout, actorId)
 
   const settings = await getStorePayoutSettings(payout.storeId)
   const token = crypto.randomBytes(TOKEN_BYTES).toString('base64url')
@@ -661,6 +801,8 @@ export const makePayout = async ({ payoutId, actorId }) => {
   ) {
     throw new PayoutBusinessError('Payout is not ready for payment', 409)
   }
+  // Store HSBC payout limit: must not have expired since Sell Now.
+  await assertLimitStillValid(payout)
 
   const allowedStatus = payout.status
   const merchantOrderNo = payout.merchantOrderNo || numericReference()
@@ -762,6 +904,8 @@ export const listPayoutsForUser = async ({ actorId, query = {} }) => {
   const actor = await loadActor(actorId)
   const filter = buildPayoutListFilter(actor, query, actorId)
   await applyPayoutSearch(filter, query)
+  await applyCompanyTab(filter, query.tab)
+  await applyPayoutLogisticsFilter(filter, query.logisticsStatus)
   const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 100)
   const page = Math.max(Number(query.page) || 1, 1)
   const [items, total] = await Promise.all([
@@ -778,7 +922,53 @@ export const listPayoutsForUser = async ({ actorId, query = {} }) => {
       .lean(),
     BuybackPayout.countDocuments(filter),
   ])
+  await attachPayoutLogisticsStatus(items)
   return { items, total, page, limit }
+}
+
+// Dropdown choices for the Customer Payouts filters. Only values that occur
+// in payouts this user may see are returned, so no other company's stores or
+// users are ever listed.
+const byLabel = (a, b) => a.label.localeCompare(b.label)
+const userOption = (row) => ({
+  value: String(row._id),
+  label: row.name || row.email || 'Unknown user',
+})
+
+export const getPayoutFilterOptions = async ({ actorId }) => {
+  const actor = await loadActor(actorId)
+  const scope = buildPayoutScope(actor, actorId)
+  const [companyIds, storeIds, payerIds, approverIds] = await Promise.all([
+    BuybackPayout.distinct('companyId', scope),
+    BuybackPayout.distinct('storeId', scope),
+    BuybackPayout.distinct('paymentClaimedBy', scope),
+    BuybackPayout.distinct('approval.decidedBy', scope),
+  ])
+  const present = (ids) => ids.filter(Boolean)
+  const [companies, stores, payers, approvers] = await Promise.all([
+    companyModel.find({ _id: { $in: present(companyIds) } }).select('name').lean(),
+    storeModel.find({ _id: { $in: present(storeIds) } }).select('storeName companyId').lean(),
+    UsersModel.find({ _id: { $in: present(payerIds) } }).select('name email').lean(),
+    UsersModel.find({ _id: { $in: present(approverIds) } }).select('name email').lean(),
+  ])
+  const canFilterCompany = ALL_COMPANY_ROLES.has(actor.role) || actor.role === ROLE_SUB_ADMIN
+  return {
+    canFilterCompany,
+    // Company tabs (focus company / other companies) for multi-company users.
+    ...(canFilterCompany ? { focusCompany: await focusCompanyInfo() } : {}),
+    companies: companies
+      .map((row) => ({ value: String(row._id), label: row.name || 'Unnamed company' }))
+      .sort(byLabel),
+    stores: stores
+      .map((row) => ({
+        value: String(row._id),
+        label: row.storeName || 'Unnamed store',
+        companyId: row.companyId ? String(row.companyId) : '',
+      }))
+      .sort(byLabel),
+    paidBy: payers.map(userOption).sort(byLabel),
+    decidedBy: approvers.map(userOption).sort(byLabel),
+  }
 }
 
 /**
@@ -830,6 +1020,8 @@ export const reconcileIncompletePayouts = async () => {
               $in: ['NOT_SENT', 'FAILED'],
             },
           },
+          // Paid but not yet handed to logistics (automatic hand-off retry).
+          { 'logistics.lotId': { $exists: false } },
         ],
         updatedAt: { $lte: staleBefore },
       },

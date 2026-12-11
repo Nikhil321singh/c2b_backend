@@ -123,6 +123,10 @@ devicesLotSchema.index({ uniqueCode: 1 });
 devicesLotSchema.index({ userId: 1 });
 devicesLotSchema.index({ createdAt: -1 });
 devicesLotSchema.index({ companyId: 1, paymentStatus: 1, createdAt: -1 });
+// Store Payments filters (newest first): store, payment mode, paid-on date.
+devicesLotSchema.index({ storeId: 1, paymentStatus: 1, createdAt: -1 });
+devicesLotSchema.index({ paymentMode: 1, createdAt: -1 });
+devicesLotSchema.index({ paidAt: -1 });
 // One logistics lot per customer payout, enforced by the database.
 devicesLotSchema.index(
   { buybackPayoutId: 1 },

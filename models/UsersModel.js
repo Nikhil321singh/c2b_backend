@@ -1,5 +1,6 @@
 import mongoose from 'mongoose'
 import { SELLER } from '../const.js'
+import { lastChangeSchema } from './auditLogModel.js'
 const { Schema } = mongoose
 
 const UsersSchema = new Schema(
@@ -44,6 +45,15 @@ const UsersSchema = new Schema(
         ref: 'store',
       },
     ],
+    // Sub Admin only: the companies Super Admin gave them. They see and act
+    // on these companies only. companyId holds the first one, so code that
+    // expects a single company keeps working.
+    assignedCompanies: [
+      {
+        type: mongoose.Types.ObjectId,
+        ref: 'company',
+      },
+    ],
     createdBy: {
       type: mongoose.Types.ObjectId,
       ref: 'users',
@@ -51,6 +61,8 @@ const UsersSchema = new Schema(
     tokenVersion: { type: Number, default: 0 },
     refreshToken: { type: String },
     refreshTokenExpiry: { type: Date },
+    // Why, when and by whom this user was last edited (full history: auditlogs)
+    lastChange: { type: lastChangeSchema },
   },
   { timestamps: true }
 )
@@ -59,6 +71,7 @@ const UsersSchema = new Schema(
 UsersSchema.index({ email: 1 }, { unique: true })
 UsersSchema.index({ role: 1, companyId: 1 })
 UsersSchema.index({ storeId: 1 })
+UsersSchema.index({ role: 1, assignedCompanies: 1 })
 
 UsersSchema.methods.isBuilderAdmin = async function () {
   return this.role === SELLER
