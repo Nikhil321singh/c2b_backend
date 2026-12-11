@@ -1,5 +1,6 @@
 import mongoose from 'mongoose'
 import { SELLER } from '../const.js'
+import { lastChangeSchema } from './auditLogModel.js'
 const { Schema } = mongoose
 
 const UsersSchema = new Schema(
@@ -60,6 +61,8 @@ const UsersSchema = new Schema(
     tokenVersion: { type: Number, default: 0 },
     refreshToken: { type: String },
     refreshTokenExpiry: { type: Date },
+    // Why, when and by whom this user was last edited (full history: auditlogs)
+    lastChange: { type: lastChangeSchema },
   },
   { timestamps: true }
 )

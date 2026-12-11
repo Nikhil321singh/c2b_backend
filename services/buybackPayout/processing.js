@@ -5,10 +5,19 @@ import { decryptPII } from '../../utils/kmsEncryption.js'
 import { safeLog } from '../../utils/piiMasking.js'
 import { autoSendPayoutToLogistics } from './logistics.js'
 import { PayoutBusinessError, classifyBankEnquiryFailure } from './validation.js'
+import { settleForStatus } from '../payoutLimit/core.js'
 
 const PAYMENT_SUCCESS_MESSAGE = 'Payment completed successfully.'
 
-const syncLeadStatus = (payout) =>
+// Mirrors the payout status on the lead and, when the store has an HSBC
+// payout limit, marks the payout's part of it as used or gives it back.
+const syncLeadStatus = async (payout) => {
+  const result = await updateLeadPayoutStatus(payout)
+  await settleForStatus(payout)
+  return result
+}
+
+const updateLeadPayoutStatus = (payout) =>
   leads.findByIdAndUpdate(payout.leadId, {
     payoutStatus: payout.status,
     ...(payout.status === PAYOUT_STATUS.SUCCESS

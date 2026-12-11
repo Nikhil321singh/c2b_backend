@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { safeLog } from '../utils/piiMasking.js'
 import crypto from 'crypto'
+import ImeiVerificationLog from '../models/ImeiVerificationLog.js'
 
 const IVS_STATUS = Object.freeze({
   CLEAN: 'CLEAN',
@@ -21,6 +22,20 @@ const IVS_STATUS_LABELS = Object.freeze({
 const MAX_RETRIES = 2
 const REQUEST_TIMEOUT = 10000
 const CONTENT_TYPE_JSON = 'application/json'
+const DEFAULT_VALIDITY_MINUTES = 60
+
+// Only genuine C-DOT answers are reused; ERROR means C-DOT was never reached.
+const CACHEABLE_STATUSES = [
+  IVS_STATUS.CLEAN,
+  IVS_STATUS.BLOCKED,
+  IVS_STATUS.STOLEN,
+  IVS_STATUS.UNKNOWN,
+]
+
+function getValidityMs() {
+  const minutes = Number(process.env.IVS_VERIFICATION_VALIDITY_MINUTES)
+  return (minutes > 0 ? minutes : DEFAULT_VALIDITY_MINUTES) * 60 * 1000
+}
 
 let cachedAccessToken = null
 let cachedRefreshToken = null
@@ -37,6 +52,26 @@ function buildConfig() {
     username: process.env.CDOT_IVS_USERNAME || '',
     password: process.env.CDOT_IVS_PASSWORD || '',
   }
+}
+
+// Luhn checksum: 15th digit of an IMEI is a check digit over the first 14.
+// Rejecting invalid IMEIs locally avoids paying for C-DOT lookups on typos.
+export function isValidImeiLuhn(imei) {
+  if (typeof imei !== 'string' || !/^\d{15}$/.test(imei)) {
+    return false
+  }
+  let sum = 0
+  for (let i = 0; i < imei.length; i++) {
+    let digit = Number(imei[i])
+    if (i % 2 === 1) {
+      digit *= 2
+      if (digit > 9) {
+        digit -= 9
+      }
+    }
+    sum += digit
+  }
+  return sum % 10 === 0
 }
 
 function generateReferenceId() {
@@ -157,7 +192,6 @@ function mapCdotStatus(cdotStatus) {
 
 async function checkSingleImei(imei, accessToken, config) {
   const requestPayload = { imeis: [imei] }
-  console.log('[IVS_DEBUG] Sending to C-DOT API:', JSON.stringify(requestPayload, null, 2))
 
   const response = await axios.post(
     `${config.baseUrl}/imei-status`,
@@ -172,7 +206,6 @@ async function checkSingleImei(imei, accessToken, config) {
   )
 
   const result = response.data
-  console.log('[IVS_DEBUG] C-DOT API response:', JSON.stringify(result, null, 2))
   if (!result || typeof result !== 'object') {
     return { status: IVS_STATUS.ERROR, rawResponse: result, details: null }
   }
@@ -187,6 +220,58 @@ async function checkSingleImei(imei, accessToken, config) {
     rawCdotStatus: imeiData.status || null,
     rawResponse: result,
     details: imeiData,
+  }
+}
+
+// Returns the latest live C-DOT result for this IMEI within the validity
+// window, matching it as either IMEI 1 or IMEI 2 of an earlier check.
+// Results that were themselves reused are skipped so the window is always
+// measured from the original C-DOT call.
+async function findRecentImeiResult(imei) {
+  const since = new Date(Date.now() - getValidityMs())
+  const matchSlot = (field) => ({
+    [field]: imei,
+    [`${field}Status`]: { $in: CACHEABLE_STATUSES },
+    [`${field}CachedFrom`]: null,
+  })
+
+  const log = await ImeiVerificationLog.findOne({
+    verifiedAt: { $gte: since },
+    ivsRawResponse: { $ne: null },
+    $or: [matchSlot('imei1'), matchSlot('imei2')],
+  })
+    .sort({ verifiedAt: -1 })
+    .lean()
+
+  if (!log) {
+    return null
+  }
+
+  const slot = log.imei1 === imei && CACHEABLE_STATUSES.includes(log.imei1Status) && !log.imei1CachedFrom
+    ? 'imei1'
+    : 'imei2'
+  const rawResponse = log.ivsRawResponse?.[slot] || null
+  const details = rawResponse?.[imei] || null
+
+  return {
+    status: log[`${slot}Status`],
+    rawCdotStatus: details?.status || null,
+    rawResponse,
+    details,
+    cachedFrom: log.referenceId,
+    originalVerifiedAt: log.verifiedAt,
+  }
+}
+
+async function getCachedImeiResult(imei, referenceId) {
+  if (!imei) {
+    return null
+  }
+  try {
+    return await findRecentImeiResult(imei)
+  } catch (error) {
+    safeLog.warn('[IVS] Cache lookup failed, falling back to C-DOT', { referenceId, error: error.message })
+    return null
   }
 }
 
@@ -261,15 +346,25 @@ function buildMessage(imei1Result, imei2Result, imei2) {
   return 'Unable to verify IMEI status. Please try again or use supervisor override.'
 }
 
-export async function verifyImeiWithIvs({ imei1, imei2, deviceModel }) {
-  const referenceId = generateReferenceId()
-  const config = buildConfig()
+function getSourceLabel(result) {
+  return result?.cachedFrom ? 'cache' : 'c-dot'
+}
 
-  safeLog.info('[IVS] Starting verification', { referenceId })
+// Fills in any IMEI not served from cache with a live C-DOT check.
+// Returns { errorResponse } when C-DOT cannot be reached for config/auth reasons.
+async function resolveLiveResults({ imei1, imei2, imei1Result, imei2Result, referenceId }) {
+  const needsImei1 = !imei1Result
+  const needsImei2 = Boolean(imei2) && !imei2Result
+
+  if (!needsImei1 && !needsImei2) {
+    return { imei1Result, imei2Result }
+  }
+
+  const config = buildConfig()
 
   if (!config.username || !config.password) {
     safeLog.warn('[IVS] C-DOT credentials not configured')
-    return buildErrorResponse(IVS_STATUS.UNKNOWN, imei2, null, 'IVS not configured. Contact system administrator.', referenceId)
+    return { errorResponse: buildErrorResponse(IVS_STATUS.UNKNOWN, imei2, null, 'IVS not configured. Contact system administrator.', referenceId) }
   }
 
   let accessToken
@@ -277,18 +372,17 @@ export async function verifyImeiWithIvs({ imei1, imei2, deviceModel }) {
     accessToken = await getValidAccessToken(config)
   } catch (authError) {
     safeLog.error('[IVS] Authentication failed', { referenceId, error: authError.message })
-    return buildErrorResponse(IVS_STATUS.ERROR, imei2, null, 'IMEI verification service authentication failed. Use supervisor override to proceed.', referenceId)
+    return { errorResponse: buildErrorResponse(IVS_STATUS.ERROR, imei2, null, 'IMEI verification service authentication failed. Use supervisor override to proceed.', referenceId) }
   }
 
-  const [imei1Result, imei2Result] = await Promise.all([
-    checkImeiWithRetry(imei1, accessToken, config, referenceId),
-    imei2 ? checkImeiWithRetry(imei2, accessToken, config, referenceId) : Promise.resolve(null),
+  const [liveImei1, liveImei2] = await Promise.all([
+    needsImei1 ? checkImeiWithRetry(imei1, accessToken, config, referenceId) : Promise.resolve(imei1Result),
+    needsImei2 ? checkImeiWithRetry(imei2, accessToken, config, referenceId) : Promise.resolve(imei2Result),
   ])
+  return { imei1Result: liveImei1, imei2Result: liveImei2 }
+}
 
-  if (!imei1Result) {
-    return buildErrorResponse(IVS_STATUS.ERROR, imei2, imei2Result, 'IMEI verification service unavailable. Please try again later or use supervisor override.', referenceId)
-  }
-
+function buildSuccessResponse(imei1Result, imei2Result, imei2, referenceId) {
   return {
     imei1Status: imei1Result.status,
     imei1CdotStatus: imei1Result.rawCdotStatus,
@@ -299,12 +393,54 @@ export async function verifyImeiWithIvs({ imei1, imei2, deviceModel }) {
       (!imei2 || imei2Result?.status === IVS_STATUS.CLEAN),
     verifiedAt: new Date().toISOString(),
     referenceId,
+    imei1CachedFrom: imei1Result.cachedFrom || null,
+    imei2CachedFrom: imei2Result?.cachedFrom || null,
     message: buildMessage(imei1Result, imei2Result, imei2),
     rawResponse: {
       imei1: imei1Result.rawResponse,
       imei2: imei2Result?.rawResponse || null,
     },
   }
+}
+
+export async function verifyImeiWithIvs({ imei1, imei2, deviceModel }) {
+  const referenceId = generateReferenceId()
+
+  safeLog.info('[IVS] Starting verification', { referenceId })
+
+  if (!isValidImeiLuhn(imei1) || (imei2 && !isValidImeiLuhn(imei2))) {
+    safeLog.warn('[IVS] IMEI failed Luhn check, skipping C-DOT call', { referenceId })
+    return buildErrorResponse(IVS_STATUS.UNKNOWN, imei2, null, 'Invalid IMEI number. Please check and re-enter.', referenceId)
+  }
+
+  const [cachedImei1, cachedImei2] = await Promise.all([
+    getCachedImeiResult(imei1, referenceId),
+    getCachedImeiResult(imei2, referenceId),
+  ])
+
+  const resolved = await resolveLiveResults({
+    imei1,
+    imei2,
+    imei1Result: cachedImei1,
+    imei2Result: cachedImei2,
+    referenceId,
+  })
+  if (resolved.errorResponse) {
+    return resolved.errorResponse
+  }
+  const { imei1Result, imei2Result } = resolved
+
+  safeLog.info('[IVS] Verification source', {
+    referenceId,
+    imei1: getSourceLabel(imei1Result),
+    imei2: imei2 ? getSourceLabel(imei2Result) : null,
+  })
+
+  if (!imei1Result) {
+    return buildErrorResponse(IVS_STATUS.ERROR, imei2, imei2Result, 'IMEI verification service unavailable. Please try again later or use supervisor override.', referenceId)
+  }
+
+  return buildSuccessResponse(imei1Result, imei2Result, imei2, referenceId)
 }
 
 export { IVS_STATUS, IVS_STATUS_LABELS, MAX_RETRIES, REQUEST_TIMEOUT }

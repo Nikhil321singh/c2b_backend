@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import { lastChangeSchema } from './auditLogModel.js'
 const { Schema } = mongoose
 
 const storeSchema = new Schema(
@@ -83,6 +84,8 @@ const storeSchema = new Schema(
         default: 30,
       },
     },
+    // Why, when and by whom this store was last edited (full history: auditlogs)
+    lastChange: { type: lastChangeSchema },
   },
   { timestamps: true }
 )

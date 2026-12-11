@@ -196,6 +196,15 @@ const buybackPayoutSchema = new Schema(
       // true when sent by the system right after the payment succeeded.
       automatic: { type: Boolean, default: false },
     },
+    // Part of the store's HSBC payout limit this payout took at Sell Now.
+    // Absent when the store had no limit turned on (payout works as before).
+    limitReservation: {
+      limitId: { type: Schema.Types.ObjectId, ref: 'storepayoutlimits' },
+      amount: Number,
+      // RESERVED: put aside; USED: paid; RELEASED: given back to the limit.
+      state: { type: String, enum: ['RESERVED', 'USED', 'RELEASED'] },
+      at: Date,
+    },
   },
   { timestamps: true },
 )

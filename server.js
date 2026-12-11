@@ -23,6 +23,8 @@ import leadLifecycleRoute from './routes/leadLifecycleRoute.js'
 import Profile_crud from './routes/ProfileCrudRoute.js'
 import outstandingRoute from './routes/outstandingRoute.js'
 import userRegistryRoute from './routes/userRegistryRoute.js'
+import auditLogRoute from './routes/auditLogRoute.js'
+import { runPayoutLimitJob } from './services/payoutLimit/jobs.js'
 import offerRoute from './routes/offerRoute.js'
 import storeRoute from './routes/storeRoute.js'
 import companyRoute from './routes/companyRoute.js'
@@ -273,6 +275,19 @@ if (
       safeLog.error('HSBC payout reconciliation job failed', error)
     }
   })
+  // Store HSBC payout limits: expiry alerts and amounts of unopened expired
+  // links given back. Every hour at minute 7.
+  cron.schedule(
+    '7 * * * *',
+    async () => {
+      try {
+        await runPayoutLimitJob()
+      } catch (error) {
+        safeLog.error('Payout limit job failed', error)
+      }
+    },
+    { timezone: 'Asia/Kolkata' },
+  )
 }
 
 const updateStatusForDevices = async () => {
@@ -549,6 +564,7 @@ server.use('/api/leadSet', leadLifecycleRoute)
 server.use('/api/profile', Profile_crud)
 server.use('/api/outstanding', outstandingRoute)
 server.use('/api/userregistry', userRegistryRoute)
+server.use('/api/audit-log', auditLogRoute)
 server.use('/api/offer', offerRoute)
 server.use('/api/store', storeRoute)
 server.use('/api/company', companyRoute)

@@ -4,7 +4,10 @@ import leadsModel from '../models/leadsModel.js'
 import usersModel from '../models/UsersModel.js'
 import storeModel from '../models/storeModel.js'
 import companyModel from '../models/companyModel.js'
-import { attachLotLogisticsStatus } from './logisticsStatusLookup.js'
+import {
+  attachLotLogisticsStatus,
+  applyLotLogisticsFilter,
+} from './logisticsStatusLookup.js'
 import transporter from '../utils/transporter.js'
 import { ROLES } from '../middlewares/rbac.js'
 import { canAccessCompany, companyFilterValue } from '../utils/companyAccess.js'
@@ -594,6 +597,8 @@ export const listStorePayments = async ({ actorId, query = {} }) => {
   const filter = buildListScope(actor, query)
   await applyRequestFilters(filter, query)
   await applyCompanyTab(filter, query.tab)
+  // Last: for Not Booked it reads the lots the other filters leave.
+  await applyLotLogisticsFilter(filter, query.logisticsStatus)
   const withOptions = query.withStores === 'true'
   const [items, total, stores, companies] = await Promise.all([
     lotPopulate(

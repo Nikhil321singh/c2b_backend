@@ -105,12 +105,13 @@ const saled = async (req, res) => {
         },
       },
       { $unwind: '$user' },
-      //NEW: Lookup Company details using user.companyId
+      // Company of the lead (a user who moved later keeps old receipts with
+      // the old company); older leads without one use the user's company.
       {
         $lookup: {
           from: 'companies',
-          localField: 'user.companyId',
-          foreignField: '_id',
+          let: { companyId: { $ifNull: ['$companyId', '$user.companyId'] } },
+          pipeline: [{ $match: { $expr: { $eq: ['$_id', '$companyId'] } } }],
           as: 'companyData',
         },
       },

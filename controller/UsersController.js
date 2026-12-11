@@ -1,3 +1,4 @@
+import { inactiveAccountBody, isInactiveUser } from '../utils/accountStatus.js'
 import users from '../models/UsersModel.js'
 import jwt from 'jsonwebtoken'
 import bcrypt from 'bcryptjs'
@@ -55,13 +56,15 @@ const updateEditUsers = async (req, res, next) => {
       password: hashedPassword,
     }
 
-    const data = await users.findOne({ _id: req.body._id })
-
-    if (data) {
-      await users.findByIdAndUpdate(id, {
-        $set: dataToSave,
+    // Existing users are edited only through PUT /api/userregistry/update,
+    // which checks scope and allowed fields and logs the change with a
+    // reason. (Looking up { _id: undefined } here used to match the first
+    // user in the database and overwrite it.)
+    if (id !== undefined && id !== null && id !== '') {
+      return res.status(403).json({
+        success: false,
+        message: 'Edit users from Register User (PUT /api/userregistry/update)',
       })
-      return res.status(200).json({ messgae: 'users updated' })
     }
 
     const { name, email, phoneNumber, state, city } = req.body
@@ -140,6 +143,20 @@ const login = async (req, res) => {
       return res
         .status(400)
         .json({ status: '400', message: 'Incorrect Password' })
+    }
+
+    // Inactive account: checked after the password, so a wrong password
+    // never reveals whether an account is active.
+    if (isInactiveUser(user)) {
+      auditLog('AUTH_FAILED', {
+        userId: user._id,
+        action: 'LOGIN_FAILED',
+        reason: 'Account inactive',
+        email: email,
+        ipAddress: req.ip || req.connection?.remoteAddress,
+        userAgent: req.get(USER_AGENT_HEADER),
+      })
+      return res.status(403).json(inactiveAccountBody())
     }
 
     const { authToken, refreshToken } = generateTokens(user, store)
@@ -427,13 +444,17 @@ const refreshTokenHandler = async (req, res) => {
       })
     })
 
-    const user = await users.findById(decoded.userId).select('refreshToken refreshTokenExpiry tokenVersion role')
+    const user = await users.findById(decoded.userId).select('refreshToken refreshTokenExpiry tokenVersion role status')
 
     if (!user) {
       return res.status(401).json({
         success: false,
         message: 'User not found',
       })
+    }
+
+    if (isInactiveUser(user)) {
+      return res.status(403).json(inactiveAccountBody())
     }
 
     if (user.refreshToken !== token) {

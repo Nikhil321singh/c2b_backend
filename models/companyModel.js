@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { lastChangeSchema } from './auditLogModel.js';
 const { Schema } = mongoose;
 
 const companySchema = new Schema(
@@ -153,7 +154,9 @@ const companySchema = new Schema(
                 recipients: [],
                 notificationTypes: ['paymentReceipt']
             }
-        }
+        },
+        // Why, when and by whom this company was last edited (full history: auditlogs)
+        lastChange: { type: lastChangeSchema }
     },
     { timestamps: true }
 );

@@ -23,7 +23,11 @@ const PROVIDER_LABELS = {
 
 const REMARKS_MAX_LENGTH = 250
 
-const payoutLotCode = () => `LOT-PO-${Date.now()}`
+// One lot per payout, so the payout's own order number (unique per payout)
+// makes the lot code unique too. A timestamp could repeat when two payouts
+// are confirmed in the same millisecond.
+export const payoutLotCode = (payout) =>
+  `LOT-PO-${payout.merchantOrderNo || payout._id}`
 
 const actorStoreIds = (actor) =>
   [actor.storeId, ...(actor.assignedStores || [])].filter(Boolean).map(String)
@@ -105,7 +109,7 @@ const createPayoutLogisticsLot = async (payout, { performedBy, lotUserId, remark
       userId: lotUserId,
       storeId: payout.storeId,
       companyId: payout.companyId,
-      uniqueCode: payoutLotCode(),
+      uniqueCode: payoutLotCode(payout),
       paidAt: payout.paidAt,
       paymentReference: reference,
       remarks: note || `Customer paid via ${reference}`,

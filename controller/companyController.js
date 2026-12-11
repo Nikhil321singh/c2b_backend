@@ -1,6 +1,13 @@
 import companyModel from '../models/companyModel.js'
 import BonusSlabConfig from '../models/BonusSlabConfig.js'
 import { safeLog } from '../utils/piiMasking.js'
+import {
+  compareUpdate,
+  lastChangeOf,
+  readChangeMeta,
+  recordChange,
+  stripChangeMeta,
+} from '../utils/changeAudit.js'
 import csv from '../controller/questionnaireController.js'
 import s3Controller from '../controller/s3.controller.js'
 import {
@@ -246,14 +253,30 @@ const create = async (req, res) => {
   }
 }
 
+// Fields set by the system, never taken from the edit form.
+const COMPANY_SYSTEM_FIELDS = [
+  '_id',
+  'id',
+  'createdBy',
+  'updatedBy',
+  'createdAt',
+  'updatedAt',
+  'companyCode', // auto-generated
+  'lastChange',
+  '__v',
+]
+
+const actorOf = (req) => ({
+  _id: req.userId,
+  role: req.userRole,
+  name: req.scopeUser?.name,
+})
+
 const update = async (req, res) => {
-  const userId = req.userId
-  req.body.updatedBy = userId
-  delete req.body.createdBy
-  delete req.body.companyCode // Prevent changing auto-generated code
+  const companyId = req.body._id || req.body.id
 
   try {
-    const exists = await companyModel.findById(req.body._id || req.body.id)
+    const exists = await companyModel.findById(companyId)
 
     if (!exists) {
       return res.status(404).json({ success: false, message: 'Company not found' })
@@ -269,6 +292,14 @@ const update = async (req, res) => {
         .status(403)
         .json({ success: false, message: 'Forbidden: Cannot update another company' })
     }
+
+    // Every company edit carries a reason; the effective date is today.
+    const meta = readChangeMeta(req.body)
+    if (meta.error) {
+      return res.status(422).json({ success: false, message: meta.error })
+    }
+    stripChangeMeta(req.body)
+    COMPANY_SYSTEM_FIELDS.forEach((field) => delete req.body[field])
 
     // Handle email configuration
     if (handleEmailConfiguration(req.body, res) === null) {
@@ -293,14 +324,49 @@ const update = async (req, res) => {
       })
     }
 
-    // Handle document uploads
-    await handleDocumentUploads(req.body, req.files, exists.attachedDocuments)
+    const before = typeof exists.toObject === 'function' ? exists.toObject() : { ...exists }
 
-    const result = await companyModel.findByIdAndUpdate(
-      req.body._id || req.body.id,
-      req.body,
+    // Handle document uploads
+    await handleDocumentUploads(req.body, req.files, before.attachedDocuments)
+
+    const changes = await compareUpdate(companyModel, before, req.body)
+    if (!changes.length) {
+      return res.status(200).json({ message: 'No changes to save', result: before })
+    }
+
+    const changedFields = new Set(changes.map((change) => change.field))
+    const set = Object.fromEntries(
+      Object.entries(req.body).filter(([field]) => changedFields.has(field)),
+    )
+    set.updatedBy = req.userId
+    set.lastChange = lastChangeOf(meta, actorOf(req), changes)
+
+    // Saved only if nobody changed the company since it was read.
+    const filter = { _id: exists._id }
+    if (before.updatedAt) {
+      filter.updatedAt = before.updatedAt
+    }
+    const result = await companyModel.findOneAndUpdate(
+      filter,
+      { $set: set },
       { new: true, runValidators: true },
     )
+    if (!result) {
+      return res.status(409).json({
+        success: false,
+        message: 'This company was changed by someone else. Please reload and try again.',
+      })
+    }
+
+    await recordChange({
+      entityType: 'company',
+      entityId: exists._id,
+      changes,
+      meta,
+      actor: actorOf(req),
+      companyIds: [exists._id],
+      req,
+    })
 
     return res.status(200).json({
       message: 'Company updated successfully',

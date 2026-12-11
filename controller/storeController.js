@@ -16,6 +16,13 @@ import {
 import mongoose from 'mongoose'
 import { parseFile } from '../utils/fileParsingUtils.js'
 import { safeLog } from '../utils/piiMasking.js'
+import {
+  compareUpdate,
+  lastChangeOf,
+  readChangeMeta,
+  recordChange,
+  stripChangeMeta,
+} from '../utils/changeAudit.js'
 
 const FP = '$price'
 const FN = '$negotiatedAmount'
@@ -155,55 +162,161 @@ const create = async (req, res) => {
   }
 }
 
+// Fields set by the system, never taken from the edit form.
+const STORE_SYSTEM_FIELDS = [
+  '_id',
+  'id',
+  'createdBy',
+  'updatedBy',
+  'createdAt',
+  'updatedAt',
+  'lastChange',
+  '__v',
+]
+
+const storeActorOf = (req) => ({
+  _id: req.userId,
+  role: req.userRole,
+  name: req.scopeUser?.name,
+})
+
+const canReachCompany = (req, companyId) =>
+  req.userRole === ROLES.SUPER_ADMIN ||
+  (isSubAdmin(req.scopeUser)
+    ? canAccessCompany(req.scopeUser, companyId)
+    : String(companyId) === String(req.userCompanyId))
+
+// A store keeps its company once it has users or leads: its history stays
+// with that company. Only Super Admin (or a Sub Admin of both companies) may
+// move an empty store.
+const checkStoreCompanyChange = async (req, existingStore) => {
+  const target = req.body.companyId
+  if (target === undefined || target === null || target === '') {
+    delete req.body.companyId
+    return null
+  }
+  if (String(target) === String(existingStore.companyId)) {
+    delete req.body.companyId
+    return null
+  }
+  if (req.userRole !== ROLES.SUPER_ADMIN && !isSubAdmin(req.scopeUser)) {
+    return { status: 403, message: 'Only Super Admin can move a store to another company' }
+  }
+  if (!mongoose.isValidObjectId(target) || !/^[a-f\d]{24}$/i.test(String(target))) {
+    return { status: 422, message: 'Invalid companyId format' }
+  }
+  if (!canReachCompany(req, target)) {
+    return { status: 403, message: 'Cannot move a store to a company not assigned to you' }
+  }
+  const [users, storeLeads] = await Promise.all([
+    UsersModel.countDocuments({
+      $or: [{ storeId: existingStore._id }, { assignedStores: existingStore._id }],
+    }),
+    leadModel.countDocuments({ storeId: existingStore._id }),
+  ])
+  if (users > 0 || storeLeads > 0) {
+    return {
+      status: 409,
+      message: `This store has ${users} user(s) and ${storeLeads} lead(s), so it stays with its company. Move the users to another store, or create a new store in the other company.`,
+    }
+  }
+  return null
+}
+
 const update = async (req, res) => {
   try {
-    const userId = req.userId
-    req.body.updatedBy = userId
-    delete req.body.createdBy
     const storeId = req.body._id || req.body.id
     if (!mongoose.isValidObjectId(storeId)) {
       return res.status(400).json({ message: 'Valid store id is required' })
     }
-    const existingStore = await storeModel
-      .findById(storeId)
-      .select('companyId')
-      .lean()
+    const existingStore = await storeModel.findById(storeId).lean()
     if (!existingStore) {
       return res.status(404).json({ message: 'Store not found' })
     }
-    if (
-      req.userRole !== ROLES.SUPER_ADMIN &&
-      (isSubAdmin(req.scopeUser)
-        ? !canAccessCompany(req.scopeUser, existingStore.companyId)
-        : String(existingStore.companyId) !== String(req.userCompanyId))
-    ) {
+    if (!canReachCompany(req, existingStore.companyId)) {
       return res
         .status(403)
         .json({ message: 'Cannot update a store from another company' })
     }
-    if (
-      req.body.payoutSettings &&
-      !PAYOUT_CONFIGURATION_ROLES.has(req.userRole)
-    ) {
-      return res
-        .status(403)
-        .json({ message: 'Payout configuration permission required' })
+
+    // Store configuration asks no reason; the log records who changed what,
+    // with this reason when none is sent. The effective date is today.
+    const meta = readChangeMeta(req.body, new Date(), { defaultReason: 'Store details updated' })
+    if (meta.error) {
+      return res.status(422).json({ message: meta.error })
     }
+    const confirmed = req.body.confirmed === true || req.body.confirmed === 'true'
+    stripChangeMeta(req.body)
+    STORE_SYSTEM_FIELDS.forEach((field) => delete req.body[field])
+
+    const companyError = await checkStoreCompanyChange(req, existingStore)
+    if (companyError) {
+      return res.status(companyError.status).json({ message: companyError.message })
+    }
+
     if (req.body.payoutSettings) {
       req.body.payoutSettings = normalizePayoutSettings(
         req.body.payoutSettings,
       )
     }
 
-    const result = await storeModel.findByIdAndUpdate(
-      { _id: storeId },
-      req.body,
+    const changes = await compareUpdate(storeModel, existingStore, req.body)
+    if (!changes.length) {
+      return res.status(200).json({ message: 'No changes to save', result: existingStore })
+    }
+    const changedFields = new Set(changes.map((change) => change.field))
+
+    // The form always sends the payout block: refuse only a real change.
+    if (changedFields.has('payoutSettings') && !PAYOUT_CONFIGURATION_ROLES.has(req.userRole)) {
+      return res
+        .status(403)
+        .json({ message: 'Payout configuration permission required' })
+    }
+    const isMove = changedFields.has('companyId')
+    if (isMove && !confirmed) {
+      return res.status(428).json({
+        message: 'Please confirm moving this store to the new company',
+        code: 'CONFIRMATION_REQUIRED',
+      })
+    }
+
+    const set = Object.fromEntries(
+      Object.entries(req.body).filter(([field]) => changedFields.has(field)),
+    )
+    set.updatedBy = req.userId
+    set.lastChange = lastChangeOf(meta, storeActorOf(req), changes)
+
+    // Saved only if nobody changed the store since it was read.
+    const filter = { _id: existingStore._id }
+    if (existingStore.updatedAt) {
+      filter.updatedAt = existingStore.updatedAt
+    }
+    const result = await storeModel.findOneAndUpdate(
+      filter,
+      { $set: set },
       { new: true, runValidators: true },
     )
+    if (!result) {
+      return res.status(409).json({
+        message: 'This store was changed by someone else. Please reload and try again.',
+      })
+    }
 
-    return res.status(200).json({ result })
+    await recordChange({
+      entityType: 'store',
+      entityId: existingStore._id,
+      action: isMove ? 'MOVE' : 'UPDATE',
+      changes,
+      meta,
+      actor: storeActorOf(req),
+      companyIds: [existingStore.companyId, result.companyId],
+      req,
+    })
+
+    return res.status(200).json({ result, message: 'Store updated successfully' })
   } catch (err) {
-    return res.status(500).json({ message: err.message, status: 500 })
+    safeLog.error('Store update error:', err)
+    return res.status(500).json({ message: 'Failed to update store', status: 500 })
   }
 }
 
