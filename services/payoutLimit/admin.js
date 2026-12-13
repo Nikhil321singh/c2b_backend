@@ -256,6 +256,9 @@ const asBoolean = (value, fallback) => {
   return fallback
 }
 
+// "2026-12-14" -> 20261214, so days compare as numbers.
+const dayNumber = (day) => Number(day.replaceAll('-', ''))
+
 // The "valid until" date from the form; the saved one when not sent.
 const readValidUntil = (value, existing) => {
   if (value === undefined) {
@@ -267,7 +270,7 @@ const readValidUntil = (value, existing) => {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     throw new PayoutLimitError('Valid until must be a date (YYYY-MM-DD), or empty for no expiry', 422)
   }
-  if (value < todayInIndia()) {
+  if (dayNumber(value) < dayNumber(todayInIndia())) {
     throw new PayoutLimitError('Valid until must be today or a later date. Leave it empty for no expiry.', 422)
   }
   return endOfIndiaDay(value)
