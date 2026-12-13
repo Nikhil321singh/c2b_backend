@@ -120,21 +120,20 @@ const requestView = (request, actor, store, companyName = '') => {
   }
 }
 
-export const listRequests = async ({ actorId, query = {} }) => {
-  const actor = await loadActor(actorId)
-  const scope = storeScopeFilter(actor)
-  if (!scope) {
-    return { items: [], total: 0, page: 1, limit: 20 }
+const applyStatusFilter = (filter, status) => {
+  if (status === 'open') {
+    filter.status = { $in: OPEN_REQUEST_STATUSES }
+  } else if (typeof status === 'string' && Object.values(STATUS).includes(status)) {
+    filter.status = status
   }
+}
+
+const buildRequestFilter = async (actor, scope, query) => {
   const filter = { ...scope }
   if (seesOnlyOwnRequests(actor)) {
     filter.requestedBy = actor._id
   }
-  if (query.status === 'open') {
-    filter.status = { $in: OPEN_REQUEST_STATUSES }
-  } else if (typeof query.status === 'string' && Object.values(STATUS).includes(query.status)) {
-    filter.status = query.status
-  }
+  applyStatusFilter(filter, query.status)
   const storeConditions = []
   if (isId(query.storeId)) {
     storeConditions.push({ storeId: query.storeId })
@@ -160,6 +159,16 @@ export const listRequests = async ({ actorId, query = {} }) => {
   if (raised) {
     filter.createdAt = raised
   }
+  return filter
+}
+
+export const listRequests = async ({ actorId, query = {} }) => {
+  const actor = await loadActor(actorId)
+  const scope = storeScopeFilter(actor)
+  if (!scope) {
+    return { items: [], total: 0, page: 1, limit: 20 }
+  }
+  const filter = await buildRequestFilter(actor, scope, query)
   const limit = Math.min(Math.max(Number.parseInt(query.limit, 10) || 20, 1), 100)
   const page = Math.max(Number.parseInt(query.page, 10) || 1, 1)
   const [rows, total] = await Promise.all([
@@ -218,10 +227,7 @@ const loadRequest = async (actor, requestId) => {
 
 const ACTIONS = ['APPROVE', 'REJECT']
 
-export const decideRequest = async ({ actorId, requestId, body = {} }) => {
-  const actor = await loadActor(actorId)
-  const { request, store } = await loadRequest(actor, requestId)
-  const action = typeof body.action === 'string' ? body.action.toUpperCase() : ''
+const assertCanDecide = (actor, request, store, action) => {
   if (!ACTIONS.includes(action)) {
     throw new PayoutLimitError('Action must be APPROVE or REJECT', 422)
   }
@@ -237,6 +243,35 @@ export const decideRequest = async ({ actorId, requestId, body = {} }) => {
   if (!OPEN_REQUEST_STATUSES.includes(request.status)) {
     throw new PayoutLimitError('This request has already been decided', 409)
   }
+}
+
+// Adds the approved amount to the store's limit. Returns the balance text
+// for the notification ('' when the store has no limit record).
+const topUpLimit = async (request, approvedAmount, actor, comment) => {
+  const topped = await StorePayoutLimit.findOneAndUpdate(
+    { storeId: request.storeId },
+    { $inc: { limitAmount: approvedAmount } },
+    { new: true },
+  ).lean()
+  if (!topped) {
+    return ''
+  }
+  await StorePayoutLimit.updateOne({ _id: topped._id }, { $set: { 'alertState.level': currentAlertLevel(topped) } })
+  await writeHistory(topped, {
+    type: HISTORY_TYPES.TOP_UP,
+    amount: approvedAmount,
+    requestId: request._id,
+    actorId: actor._id,
+    note: comment ? `Request approved: ${comment}` : 'Request approved',
+  })
+  return ` Now available: ${formatInr(balanceOf(topped).availableAmount)}.`
+}
+
+export const decideRequest = async ({ actorId, requestId, body = {} }) => {
+  const actor = await loadActor(actorId)
+  const { request, store } = await loadRequest(actor, requestId)
+  const action = typeof body.action === 'string' ? body.action.toUpperCase() : ''
+  assertCanDecide(actor, request, store, action)
   const comment = readComment(body.comment, action === 'REJECT', 'reason for rejecting')
   const approvedAmount = action === 'APPROVE' ? readAmount(body.approvedAmount ?? request.amount, 'Approved amount') : 0
   const nextStatus = action === 'APPROVE' ? STATUS.APPROVED : STATUS.REJECTED
@@ -259,25 +294,7 @@ export const decideRequest = async ({ actorId, requestId, body = {} }) => {
     throw new PayoutLimitError('Someone else just updated this request. Please reload.', 409)
   }
 
-  let balanceText = ''
-  if (action === 'APPROVE') {
-    const topped = await StorePayoutLimit.findOneAndUpdate(
-      { storeId: request.storeId },
-      { $inc: { limitAmount: approvedAmount } },
-      { new: true },
-    ).lean()
-    if (topped) {
-      await StorePayoutLimit.updateOne({ _id: topped._id }, { $set: { 'alertState.level': currentAlertLevel(topped) } })
-      await writeHistory(topped, {
-        type: HISTORY_TYPES.TOP_UP,
-        amount: approvedAmount,
-        requestId: request._id,
-        actorId: actor._id,
-        note: `Request approved${comment ? `: ${comment}` : ''}`,
-      })
-      balanceText = ` Now available: ${formatInr(balanceOf(topped).availableAmount)}.`
-    }
-  }
+  const balanceText = action === 'APPROVE' ? await topUpLimit(request, approvedAmount, actor, comment) : ''
 
   const amountText =
     action === 'APPROVE' && approvedAmount !== request.amount

@@ -58,14 +58,14 @@ export const attachPayoutLogisticsStatus = async (items = []) => {
   const sent = items.filter((item) => item?.logistics?.lotId && key(item.leadId))
   const leadIds = [...new Set(sent.map((item) => key(item.leadId)))]
   const rows = leadIds.length ? await safeFind({ leadId: { $in: leadIds } }) : []
-  if (rows === null) {
-    return items
-  }
-  const byLead = new Map(rows.map((row) => [key(row.leadId), row.logisticsStatus]))
-  for (const item of items) {
-    item.logisticsStatus = item?.logistics?.lotId
-      ? knownStatus(byLead.get(key(item.leadId)))
-      : NOT_SENT
+  // A failed lookup (null) leaves the items as they are.
+  if (rows !== null) {
+    const byLead = new Map(rows.map((row) => [key(row.leadId), row.logisticsStatus]))
+    for (const item of items) {
+      item.logisticsStatus = item?.logistics?.lotId
+        ? knownStatus(byLead.get(key(item.leadId)))
+        : NOT_SENT
+    }
   }
   return items
 }
@@ -86,13 +86,13 @@ export const summariseLot = (lot, rows) => {
   const summary = LOGISTICS_STATUS_ORDER.filter((status) => counts.has(status)).map(
     (status) => ({ status, count: counts.get(status) }),
   )
-  let status = LOGISTICS_STATUS.NOT_BOOKED
+  let lotStatus = LOGISTICS_STATUS.NOT_BOOKED
   if (summary.length === 1) {
-    status = summary[0].status
+    lotStatus = summary[0].status
   } else if (summary.length > 1) {
-    status = MIXED
+    lotStatus = MIXED
   }
-  return { logisticsStatus: status, logisticsSummary: summary }
+  return { logisticsStatus: lotStatus, logisticsSummary: summary }
 }
 
 // Same rule as the Logistics screen (PAID_LOT_MATCH): a lot is listed there
@@ -108,14 +108,7 @@ export const isLotInLogistics = (lot) =>
 
 const NOT_SENT_LOT = { logisticsStatus: NOT_SENT, logisticsSummary: [] }
 
-export const attachLotLogisticsStatus = async (lots = []) => {
-  const lotIds = [
-    ...new Set(lots.filter(isLotInLogistics).map((lot) => key(lot?._id)).filter(Boolean)),
-  ]
-  const rows = lotIds.length ? await safeFind({ lotId: { $in: lotIds } }) : []
-  if (rows === null) {
-    return lots
-  }
+const applyLotSummaries = (lots, rows) => {
   const byLot = new Map()
   for (const row of rows) {
     const lotKey = key(row.lotId)
@@ -129,6 +122,17 @@ export const attachLotLogisticsStatus = async (lots = []) => {
       lot,
       isLotInLogistics(lot) ? summariseLot(lot, byLot.get(key(lot._id)) || []) : NOT_SENT_LOT,
     )
+  }
+}
+
+export const attachLotLogisticsStatus = async (lots = []) => {
+  const lotIds = [
+    ...new Set(lots.filter(isLotInLogistics).map((lot) => key(lot?._id)).filter(Boolean)),
+  ]
+  const rows = lotIds.length ? await safeFind({ lotId: { $in: lotIds } }) : []
+  // A failed lookup (null) leaves the lots as they are.
+  if (rows !== null) {
+    applyLotSummaries(lots, rows)
   }
   return lots
 }

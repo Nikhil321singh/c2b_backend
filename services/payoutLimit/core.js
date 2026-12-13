@@ -24,12 +24,20 @@ const validityText = (limit) =>
 
 export const expiredSaleMessage = (limit) => {
   const { availableAmount } = balanceOf(limit)
-  return `Cannot complete this sale: the store's payout limit expired on ${formatDate(limit.validUntil)}. The unused ${formatInr(availableAmount)} is kept and works again once Super Admin sets a new date. Please contact Super Admin.`
+  return (
+    `Cannot complete this sale: the store's payout limit expired on ${formatDate(limit.validUntil)}. ` +
+    `The unused ${formatInr(availableAmount)} is kept and works again once Super Admin sets a new date. ` +
+    'Please contact Super Admin.'
+  )
 }
 
 export const notEnoughSaleMessage = (limit, amount) => {
   const { availableAmount, limitAmount } = balanceOf(limit)
-  return `Cannot complete this sale: the store's payout limit is too low. This sale needs ${formatInr(amount)}, but only ${formatInr(availableAmount)} is available (limit ${formatInr(limitAmount)}, ${validityText(limit)}). ${HOW_TO_GET_MORE}`
+  return (
+    `Cannot complete this sale: the store's payout limit is too low. This sale needs ${formatInr(amount)}, ` +
+    `but only ${formatInr(availableAmount)} is available ` +
+    `(limit ${formatInr(limitAmount)}, ${validityText(limit)}). ${HOW_TO_GET_MORE}`
+  )
 }
 
 // Codes the Sell Now screen reads to offer "Request more limit" right away.
@@ -305,7 +313,8 @@ export const assertLimitStillValid = async (payout, now = new Date()) => {
   const limit = await StorePayoutLimit.findById(reservation.limitId).lean()
   if (limit?.enabled && limit.validUntil && new Date(limit.validUntil) < now) {
     throw new PayoutBusinessError(
-      `Payment on hold: the store's payout limit expired on ${formatDate(limit.validUntil)}. Ask Super Admin to set a new date, then try again. The amount stays put aside for this customer.`,
+      `Payment on hold: the store's payout limit expired on ${formatDate(limit.validUntil)}. ` +
+        'Ask Super Admin to set a new date, then try again. The amount stays put aside for this customer.',
       409,
     )
   }

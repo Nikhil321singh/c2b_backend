@@ -1,4 +1,3 @@
-import { readStatusValue } from '../utils/accountStatus.js'
 import userRegistry from '../models/UsersModel.js'
 import bcrypt from 'bcryptjs'
 import { BulkUserUpload, BulkUserUploadLog } from '../models/BulkUploadModel.js'
@@ -8,80 +7,51 @@ import storeModel from '../models/storeModel.js'
 import { parseFile } from '../utils/fileParsingUtils.js'
 import { processRows } from './bulkUserUploadHelpers.js'
 import { safeLog } from '../utils/piiMasking.js'
-import leads from '../models/leadsModel.js'
-import {
-  compareUpdate,
-  diffRecord,
-  lastChangeOf,
-  readChangeMeta,
-  recordChange,
-} from '../utils/changeAudit.js'
+import { compareUpdate, lastChangeOf, readChangeMeta, recordChange } from '../utils/changeAudit.js'
 import {
   SUPER_ADMIN_MANAGED_ROLES,
   canAccessCompany,
   companyFilterValue,
-  companyIdsOf,
   isSubAdmin,
 } from '../utils/companyAccess.js'
-
-const ISE = 'Internal Server Error'
-
-const roleSaleUser = 'Sale User'
-const roleSales = 'Sales'
-const roleTechnician = 'Technician'
-const roleManager = 'Manager'
-const roleAdmin = 'Admin'
-const roleAdminManager = 'Admin Manager'
-const roleCompanyAdmin = 'Company Admin'
-const roleStoreAdmin = 'Store Admin'
-const roleAccountsUser = 'Accounts User'
-const superAdmin = 'Super Admin'
-const roleSubAdmin = 'Sub Admin'
-
-const PASSWORD_MIN_LENGTH = 6
-const BULK_PASSWORD_MIN_LENGTH = 6
-
-// Query field selections (used multiple times)
-const SELECT_ROLE_COMPANY = 'role companyId assignedCompanies'
-const SELECT_COMPANY_ROLE = 'companyId role assignedCompanies'
-const SELECT_COMPANY_CREATED_BY = 'companyId createdBy role'
-const SELECT_USER_SCOPE = 'role storeId companyId assignedStores assignedCompanies'
-const USER_ROLES = [
-  roleAdminManager,
-  roleTechnician,
+import {
+  ISE,
   roleSaleUser,
-  roleAdmin,
-  roleCompanyAdmin,
-  roleManager,
   roleSales,
-  roleStoreAdmin,
-  roleAccountsUser,
-  roleSubAdmin,
-]
-
-// Roles with assigned stores (for filtering)
-const ROLES_WITH_ASSIGNED_STORES = [
-  roleAdminManager,
   roleTechnician,
-  roleManager,
-]
-
-// Error messages
-const ERROR_MSGS = {
-  INVALID_COMPANY_ID: 'Invalid companyId format',
-  FORBIDDEN_DIFFERENT_COMPANY:
-    'Forbidden: Cannot search users from another company',
-  NOT_ASSIGNED_TO_STORE: 'User not assigned to a store.',
-  FORBIDDEN_USER_NOT_FOUND: 'Forbidden: User not found.',
-  ACCOUNTS_USER_SUPER_ADMIN_ONLY:
-    'Only Super Admin can create, change or assign the Accounts User role',
-  SUB_ADMIN_SUPER_ADMIN_ONLY:
-    'Only Super Admin can create, change or assign the Sub Admin role',
-  SUB_ADMIN_COMPANIES_REQUIRED: 'Choose at least one company for the Sub Admin',
-  SUB_ADMIN_COMPANY_NOT_FOUND: 'One or more of the chosen companies do not exist',
-  OTHER_COMPANY: 'You can only manage users of the companies assigned to you',
-  USER_NOT_FOUND: 'User not found',
-}
+  roleAdminManager,
+  roleCompanyAdmin,
+  roleAccountsUser,
+  superAdmin,
+  roleSubAdmin,
+  PASSWORD_MIN_LENGTH,
+  SELECT_ROLE_COMPANY,
+  SELECT_COMPANY_ROLE,
+  SELECT_COMPANY_CREATED_BY,
+  SELECT_USER_SCOPE,
+  USER_ROLES,
+  ROLES_WITH_ASSIGNED_STORES,
+  ERROR_MSGS,
+} from './userRegistryConstants.js'
+import {
+  validateSubAdminCompanies,
+  MOVE_FIELDS,
+  pickFields,
+  checkCompanyMove,
+  checkEditStores,
+  checkEditRole,
+  pinLeadsToOldScope,
+  loadEditUsers,
+  checkRefusedChanges,
+  applyStatusChange,
+  normaliseContactFields,
+  buildUserUpdate,
+  saveUserIfUnchanged,
+  editSuccessMessage,
+  sendFailure,
+  editableFields,
+  moveNeedsConfirmation,
+} from './userEditHelpers.js'
 
 // ---------------- Helper Functions ----------------
 // Helper to validate store assignment for user creation
@@ -250,127 +220,6 @@ const validateUserDoesNotExist = async (email) => {
 const validatePasswordLength = (password) => {
   if (password.length < PASSWORD_MIN_LENGTH) {
     return 'Password size is very too small'
-  }
-  return null
-}
-
-// Roles each editor may NOT edit. Company Admin and Admin Manager only edit
-// users below them in their own company; Super Admin, Sub Admin and Accounts
-// User accounts are managed by Super Admin only.
-const LIMITED_EDITOR_ROLES = new Set([roleCompanyAdmin, roleAdminManager])
-const ROLES_ABOVE_EDITOR = {
-  [roleCompanyAdmin]: new Set([superAdmin, roleSubAdmin, roleAccountsUser, roleCompanyAdmin]),
-  [roleAdminManager]: new Set([
-    superAdmin,
-    roleSubAdmin,
-    roleAccountsUser,
-    roleCompanyAdmin,
-    roleAdminManager,
-  ]),
-}
-
-const idsOf = (list) => (Array.isArray(list) ? list : []).filter(Boolean).map(String)
-
-// Admin Manager: users they created, or users working in one of their stores.
-const inAdminManagerStores = (loggedInUser, existingUser) => {
-  if (existingUser.createdBy && String(existingUser.createdBy) === String(loggedInUser._id)) {
-    return true
-  }
-  const mine = new Set(idsOf(loggedInUser.assignedStores))
-  const theirs = [...idsOf(existingUser.assignedStores), ...idsOf([existingUser.storeId])]
-  return theirs.length > 0 && theirs.every((storeId) => mine.has(storeId))
-}
-
-// Helper to check edit permissions
-const checkEditPermission = (loggedInUser, existingUser) => {
-  // Super Admin can edit anyone
-  if (loggedInUser.role === superAdmin) {
-    return null
-  }
-
-  // Only Super Admin edits an Accounts User, a Sub Admin or a Super Admin.
-  if (existingUser.role === roleAccountsUser) {
-    return ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY
-  }
-  if (existingUser.role === roleSubAdmin || existingUser.role === superAdmin) {
-    return ERROR_MSGS.SUB_ADMIN_SUPER_ADMIN_ONLY
-  }
-
-  // Sub Admin: any user of the assigned companies.
-  if (isSubAdmin(loggedInUser)) {
-    return canAccessCompany(loggedInUser, existingUser.companyId)
-      ? null
-      : ERROR_MSGS.OTHER_COMPANY
-  }
-
-  if (!LIMITED_EDITOR_ROLES.has(loggedInUser.role)) {
-    return 'You are not allowed to edit users'
-  }
-
-  // Company Admin / Admin Manager: own company only, always (having created
-  // the user earlier does not reach into another company).
-  if (
-    !existingUser.companyId ||
-    String(existingUser.companyId) !== String(loggedInUser.companyId)
-  ) {
-    return 'Cannot edit user from another company'
-  }
-  if (String(existingUser._id) === String(loggedInUser._id)) {
-    return 'You cannot edit your own account here; ask your administrator'
-  }
-  if (ROLES_ABOVE_EDITOR[loggedInUser.role].has(existingUser.role)) {
-    return `A ${loggedInUser.role} cannot edit a ${existingUser.role}`
-  }
-  if (loggedInUser.role === roleAdminManager && !inAdminManagerStores(loggedInUser, existingUser)) {
-    return 'You can only edit users of your stores'
-  }
-
-  return null
-}
-
-// Helper to validate assigned stores for user edit
-const validateEditAssignedStores = async (assignedStores, companyId) => {
-  if (assignedStores === undefined) {
-    return null
-  }
-
-  if (!Array.isArray(assignedStores)) {
-    return 'assignedStores must be an array'
-  }
-
-  if (assignedStores.length > 0) {
-    const validAssignedStores = assignedStores.filter(
-      (id) => id && typeof id === 'string' && mongoose.Types.ObjectId.isValid(id)
-    )
-
-    if (validAssignedStores.length !== assignedStores.length) {
-      return 'assignedStores contains invalid store IDs'
-    }
-
-    const stores = await storeModel.find({
-      _id: { $in: validAssignedStores },
-      companyId: companyId,
-    })
-
-    if (stores.length !== assignedStores.length) {
-      return 'Some assigned stores do not belong to this company or do not exist'
-    }
-  }
-
-  return null
-}
-
-// Helper to validate storeId for user edit
-const validateEditStoreId = (storeId, updateData) => {
-  if (storeId === undefined) {
-    return null
-  }
-  if (storeId === '' || storeId === null) {
-    updateData.storeId = null // Allow clearing the storeId
-    return null
-  }
-  if (typeof storeId !== 'string' || !mongoose.Types.ObjectId.isValid(storeId)) {
-    return 'Invalid storeId format'
   }
   return null
 }
@@ -721,24 +570,63 @@ const updatePassword = async (req, res) => {
   }
 }
 
-// Sub Admin's companies: a non-empty list of existing company ids. Returns
-// { ids } (strings, no duplicates) or { error }.
-const validateSubAdminCompanies = async (assignedCompanies) => {
-  if (!Array.isArray(assignedCompanies) || assignedCompanies.length === 0) {
-    return { error: ERROR_MSGS.SUB_ADMIN_COMPANIES_REQUIRED }
+// ---------------- Create User ----------------
+// Sub Admin companies chosen by the creator (Super Admin only).
+// Returns { failure } or { ids }.
+const resolveSubAdminCompanies = async (creatorId, assignedCompanies) => {
+  const creator = await userRegistry.findById(creatorId).select('role')
+  if (creator?.role !== superAdmin) {
+    return { failure: { status: 403, msg: ERROR_MSGS.SUB_ADMIN_SUPER_ADMIN_ONLY } }
   }
-  const ids = [...new Set(assignedCompanies.map((id) => (typeof id === 'string' ? id.trim() : '')))]
-  if (ids.some((id) => !mongoose.Types.ObjectId.isValid(id) || !/^[a-f\d]{24}$/i.test(id))) {
-    return { error: ERROR_MSGS.SUB_ADMIN_COMPANY_NOT_FOUND }
+  const checked = await validateSubAdminCompanies(assignedCompanies)
+  if (checked.error) {
+    return { failure: { status: 422, msg: checked.error } }
   }
-  const found = await companyModel.countDocuments({ _id: { $in: ids } })
-  if (found !== ids.length) {
-    return { error: ERROR_MSGS.SUB_ADMIN_COMPANY_NOT_FOUND }
-  }
-  return { ids }
+  return { ids: checked.ids }
 }
 
-// ---------------- Create User ----------------
+// Role, duplicate-user and password rules for a new user, checked in order.
+// Returns the first failure, or null.
+const checkNewUserRules = async (loggedInUser, role, companyId, email, password) => {
+  const roleError = validateRoleAllowed(role)
+  if (roleError) {
+    return { status: 422, msg: roleError }
+  }
+  const creatorRoleError = validateCreatorCanAssignRole(loggedInUser, role)
+  if (creatorRoleError) {
+    return { status: 403, msg: creatorRoleError }
+  }
+  // Check if Company Admin already exists
+  const companyAdminError = await validateCompanyAdminUniqueness(role, companyId)
+  if (companyAdminError) {
+    return { status: 422, msg: companyAdminError }
+  }
+  // Check if user already exists
+  const existingUserError = await validateUserDoesNotExist(email)
+  if (existingUserError) {
+    return { status: 422, msg: existingUserError }
+  }
+  const passwordError = validatePasswordLength(password)
+  if (passwordError) {
+    return { status: 500, msg: passwordError }
+  }
+  return null
+}
+
+// Store fields of the new user; a Sub Admin has no store.
+// Returns { error } or { storeId, assignedStores }.
+const newUserStoreFields = async (role, storeId, assignedStores, companyId) => {
+  if (role === roleSubAdmin) {
+    return { storeId: undefined, assignedStores: [] }
+  }
+  const storeValidation = await validateStoreAssignment(storeId, assignedStores, role, companyId)
+  if (storeValidation.error) {
+    return { error: storeValidation.error }
+  }
+  const { shouldUseAssignedStores, validatedAssignedStores } = storeValidation
+  return resolveStoreAssignment(storeId, shouldUseAssignedStores, validatedAssignedStores)
+}
+
 const createUser = async (req, res) => {
   const userDetail = req.body
   try {
@@ -755,15 +643,11 @@ const createUser = async (req, res) => {
     // Sub Admin: the chosen companies; the first one is their companyId.
     let subAdminCompanies = []
     if (role === roleSubAdmin) {
-      const creator = await userRegistry.findById(req.userId).select('role')
-      if (creator?.role !== superAdmin) {
-        return res.status(403).json({ msg: ERROR_MSGS.SUB_ADMIN_SUPER_ADMIN_ONLY })
+      const chosen = await resolveSubAdminCompanies(req.userId, userDetail.assignedCompanies)
+      if (chosen.failure) {
+        return sendFailure(res, chosen.failure)
       }
-      const checked = await validateSubAdminCompanies(userDetail.assignedCompanies)
-      if (checked.error) {
-        return res.status(422).json({ msg: checked.error })
-      }
-      subAdminCompanies = checked.ids
+      subAdminCompanies = chosen.ids
       companyId = subAdminCompanies[0]
     }
 
@@ -794,53 +678,15 @@ const createUser = async (req, res) => {
       return res.status(403).json({ msg: scopingError })
     }
 
-    // Validate role is allowed
-    const roleError = validateRoleAllowed(role)
-    if (roleError) {
-      return res.status(422).json({ msg: roleError })
-    }
-    const creatorRoleError = validateCreatorCanAssignRole(loggedInUser, role)
-    if (creatorRoleError) {
-      return res.status(403).json({ msg: creatorRoleError })
+    const ruleFailure = await checkNewUserRules(loggedInUser, role, companyId, email, password)
+    if (ruleFailure) {
+      return sendFailure(res, ruleFailure)
     }
 
-    // Check if Company Admin already exists
-    const companyAdminError = await validateCompanyAdminUniqueness(
-      role,
-      companyId
-    )
-    if (companyAdminError) {
-      return res.status(422).json({ msg: companyAdminError })
+    const storeFields = await newUserStoreFields(role, storeId, assignedStores, companyId)
+    if (storeFields.error) {
+      return res.status(400).json({ msg: storeFields.error })
     }
-
-    // Check if user already exists
-    const existingUserError = await validateUserDoesNotExist(email)
-    if (existingUserError) {
-      return res.status(422).json({ msg: existingUserError })
-    }
-
-    // Validate password length
-    const passwordError = validatePasswordLength(password)
-    if (passwordError) {
-      return res.status(500).json({ msg: passwordError })
-    }
-
-    // Validate store assignments (a Sub Admin has no store)
-    const storeValidation =
-      role === roleSubAdmin
-        ? { shouldUseAssignedStores: false, validatedAssignedStores: [] }
-        : await validateStoreAssignment(storeId, assignedStores, role, companyId)
-    if (storeValidation.error) {
-      return res.status(400).json({ msg: storeValidation.error })
-    }
-
-    const { shouldUseAssignedStores, validatedAssignedStores } = storeValidation
-
-    const resolvedStore = resolveStoreAssignment(
-      storeId,
-      shouldUseAssignedStores,
-      validatedAssignedStores
-    )
 
     const hashedPassword = await bcrypt.hash(password, 5)
     const newUser = await userRegistry.create({
@@ -855,8 +701,8 @@ const createUser = async (req, res) => {
       address: userDetail.address,
       city: userDetail.city,
       companyId,
-      storeId: role === roleSubAdmin ? undefined : resolvedStore.storeId,
-      assignedStores: role === roleSubAdmin ? [] : resolvedStore.assignedStores,
+      storeId: storeFields.storeId,
+      assignedStores: storeFields.assignedStores,
       assignedCompanies: subAdminCompanies,
       createdBy: req.userId || undefined, // Store who created this user
     })
@@ -874,220 +720,20 @@ const createUser = async (req, res) => {
 }
 
 // ---------------- Edit User ----------------
-// Fields each editor may change. Company Admin and Admin Manager: store,
-// reporting manager and contact details only. Super Admin and Sub Admin may
-// also change email, role and company (a move). Anything else in the body
-// (status, password, tokens, createdBy ...) is never written here.
-const CONTACT_EDIT_FIELDS = [
-  'firstName',
-  'lastName',
-  'phoneNumber',
-  'city',
-  'state',
-  'address',
-  'pincode',
-  'managerName',
-  'storeId',
-  'assignedStores',
-]
-const PRIVILEGED_EDIT_FIELDS = ['email', 'role', 'grestMember', 'companyId', 'assignedCompanies']
-// Active / inactive: anyone who may edit the user may change it, except on
-// their own account.
-const STATUS_FIELD = 'status'
-// A change of any of these is a move and needs an explicit confirmation.
-const MOVE_FIELDS = new Set(['companyId', 'storeId', 'assignedStores'])
-// A change of any of these changes what the user can reach: their sessions end
-// so the next sign-in carries only the new access.
-const SCOPE_FIELDS = new Set([...MOVE_FIELDS, 'role', 'assignedCompanies', STATUS_FIELD])
-const EDIT_TARGET_SELECT = '-password -refreshToken -refreshTokenExpiry'
-const SAFE_USER_SELECT = '-password -refreshToken -refreshTokenExpiry -tokenVersion'
-
-const pickFields = (body, fields) =>
-  fields.reduce((picked, field) => {
-    if (body[field] !== undefined) {
-      picked[field] = body[field]
-    }
-    return picked
-  }, {})
-
-const isHexId = (id) => typeof id === 'string' && /^[a-f\d]{24}$/i.test(id)
-const isConfirmed = (value) => value === true || value === 'true'
-
-// Privileged fields a Company Admin / Admin Manager tried to change (the form
-// sends them unchanged, so only a real difference is refused).
-const refusedChanges = async (existingUser, body) => {
-  const tried = pickFields(body, PRIVILEGED_EDIT_FIELDS)
-  if (typeof tried.email === 'string' && typeof existingUser.email === 'string') {
-    if (tried.email.trim().toLowerCase() === existingUser.email.trim().toLowerCase()) {
-      delete tried.email
-    }
-  }
-  const changes = await diffRecord(existingUser, tried, Object.keys(tried))
-  return changes.map((change) => change.field)
-}
-
-// Moving to another company: Super Admin to any company, Sub Admin between
-// assigned companies. Stores of the old company never come along.
-const checkCompanyMove = async (loggedInUser, existingUser, updateData, body) => {
-  if (updateData.companyId === undefined) {
-    return null
-  }
-  const target = String(updateData.companyId)
-  if (target === String(existingUser.companyId)) {
-    delete updateData.companyId
-    return null
-  }
-  if (!isHexId(target)) {
-    return { status: 422, msg: ERROR_MSGS.INVALID_COMPANY_ID }
-  }
-  if (isSubAdmin(loggedInUser) && !canAccessCompany(loggedInUser, target)) {
-    return { status: 403, msg: ERROR_MSGS.OTHER_COMPANY }
-  }
-  if (!(await companyModel.exists({ _id: target }))) {
-    return { status: 422, msg: 'The chosen company does not exist' }
-  }
-  if (body.storeId === undefined) {
-    updateData.storeId = null
-  }
-  if (body.assignedStores === undefined) {
-    updateData.assignedStores = []
-  }
-  return null
-}
-
-// Stores must belong to the user's (new) company; an Admin Manager may only
-// give stores they manage themselves.
-const checkEditStores = async (loggedInUser, updateData, companyId) => {
-  const assignedError = await validateEditAssignedStores(updateData.assignedStores, companyId)
-  if (assignedError) {
-    return { status: 400, msg: assignedError }
-  }
-  const storeIdError = validateEditStoreId(updateData.storeId, updateData)
-  if (storeIdError) {
-    return { status: 400, msg: storeIdError }
-  }
-  if (updateData.storeId) {
-    const store = await storeModel.exists({ _id: updateData.storeId, companyId })
-    if (!store) {
-      return { status: 400, msg: 'The chosen store does not belong to this company' }
-    }
-  }
-  if (loggedInUser.role === roleAdminManager) {
-    const mine = new Set(idsOf(loggedInUser.assignedStores))
-    const given = [...idsOf(updateData.assignedStores), ...idsOf([updateData.storeId])]
-    if (given.some((storeId) => !mine.has(storeId))) {
-      return { status: 403, msg: 'You can only assign stores you manage' }
-    }
-  }
-  return null
-}
-
-// Role rules (unchanged) and the Sub Admin company list.
-const checkEditRole = async (loggedInUser, existingUser, updateData, body) => {
-  const { role } = updateData
-  if (role && !USER_ROLES.includes(role)) {
-    return { status: 422, msg: 'Cannot Assign This Role Out of Scope' }
-  }
-  if (role === roleAccountsUser && role !== existingUser.role && loggedInUser.role !== superAdmin) {
-    return { status: 403, msg: ERROR_MSGS.ACCOUNTS_USER_SUPER_ADMIN_ONLY }
-  }
-  if (role === roleSubAdmin && role !== existingUser.role && loggedInUser.role !== superAdmin) {
-    return { status: 403, msg: ERROR_MSGS.SUB_ADMIN_SUPER_ADMIN_ONLY }
-  }
-
-  // Sub Admin companies: required while the user is (or becomes) a Sub
-  // Admin, cleared when they stop being one. Super Admin only.
-  if (loggedInUser.role !== superAdmin) {
-    delete updateData.assignedCompanies
-  }
-  const finalRole = role || existingUser.role
-  if (finalRole === roleSubAdmin) {
-    const changing = role === roleSubAdmin && existingUser.role !== roleSubAdmin
-    if (changing || body.assignedCompanies !== undefined) {
-      const checked = await validateSubAdminCompanies(body.assignedCompanies)
-      if (checked.error) {
-        return { status: 422, msg: checked.error }
-      }
-      updateData.assignedCompanies = checked.ids
-      updateData.companyId = checked.ids[0]
-      updateData.storeId = null
-      updateData.assignedStores = []
-    } else {
-      delete updateData.companyId
-    }
-  } else if (existingUser.role === roleSubAdmin) {
-    updateData.assignedCompanies = []
-  }
-  return null
-}
-
-// Old company data stays with the old company: leads that only point at the
-// user (no company / store of their own) are pinned to the old company and
-// store before the user moves, so they do not follow the user.
-const pinLeadsToOldScope = async (existingUser, changedFields) => {
-  if (changedFields.has('companyId') && existingUser.companyId) {
-    await leads.updateMany(
-      { userId: existingUser._id, companyId: null },
-      { $set: { companyId: existingUser.companyId } },
-    )
-  }
-  if (changedFields.has('storeId') && existingUser.storeId) {
-    await leads.updateMany(
-      { userId: existingUser._id, storeId: null },
-      { $set: { storeId: existingUser.storeId } },
-    )
-  }
-}
-
-// Message after saving when the active / inactive status changed.
-const statusMessage = (changedFields, updatedUser) => {
-  if (!changedFields.has(STATUS_FIELD)) {
-    return null
-  }
-  return updatedUser.status === false
-    ? 'User is now inactive. They have been signed out and cannot log in until made active again.'
-    : 'User is now active and can log in again.'
-}
 
 const editUser = async (req, res) => {
   try {
     const body = req.body || {}
-    const { userID } = body
-
-    if (!userID || typeof userID !== 'string' || !mongoose.Types.ObjectId.isValid(userID)) {
-      return res.status(422).json({ msg: 'Valid userID is required' })
+    const loaded = await loadEditUsers(body, req.userId)
+    if (loaded.failure) {
+      return sendFailure(res, loaded.failure)
     }
-
-    const existingUser = await userRegistry.findById(userID).select(EDIT_TARGET_SELECT).lean()
-    if (!existingUser) {
-      return res.status(404).json({ msg: 'User not found, failed to update data' })
-    }
-
-    const loggedInUser = await userRegistry
-      .findById(req.userId)
-      .select('name role companyId assignedCompanies assignedStores')
-      .lean()
-    if (!loggedInUser) {
-      return res.status(403).json({ msg: ERROR_MSGS.FORBIDDEN_USER_NOT_FOUND })
-    }
-
-    const permissionError = checkEditPermission(loggedInUser, existingUser)
-    if (permissionError) {
-      return res.status(403).json({ msg: permissionError })
-    }
-
-    if (body.password !== undefined) {
-      return res.status(422).json({ msg: 'Password cannot be changed here' })
-    }
+    const { existingUser, loggedInUser } = loaded
 
     const fullEditor = loggedInUser.role === superAdmin || isSubAdmin(loggedInUser)
-    if (!fullEditor) {
-      const refused = await refusedChanges(existingUser, body)
-      if (refused.length) {
-        return res
-          .status(403)
-          .json({ msg: `You are not allowed to change: ${refused.join(', ')}` })
-      }
+    const refusal = await checkRefusedChanges(fullEditor, existingUser, body)
+    if (refusal) {
+      return sendFailure(res, refusal)
     }
 
     const meta = readChangeMeta(body)
@@ -1097,47 +743,21 @@ const editUser = async (req, res) => {
 
     const updateData = pickFields(
       body,
-      fullEditor ? [...CONTACT_EDIT_FIELDS, ...PRIVILEGED_EDIT_FIELDS] : CONTACT_EDIT_FIELDS,
+      editableFields(fullEditor),
     )
 
-    if (body.status !== undefined) {
-      const status = readStatusValue(body.status)
-      if (status === undefined) {
-        return res.status(422).json({ msg: 'Status must be active (true) or inactive (false)' })
-      }
-      const ownAccount = String(existingUser._id) === String(loggedInUser._id)
-      if (ownAccount && status === false && existingUser.status !== false) {
-        return res.status(403).json({ msg: 'You cannot make your own account inactive' })
-      }
-      updateData.status = status
-    }
-
     const failure =
+      applyStatusChange(body, existingUser, loggedInUser, updateData) ||
       (await checkEditRole(loggedInUser, existingUser, updateData, body)) ||
       (await checkCompanyMove(loggedInUser, existingUser, updateData, body)) ||
       (await checkEditStores(
         loggedInUser,
         updateData,
         updateData.companyId || existingUser.companyId,
-      ))
+      )) ||
+      (await normaliseContactFields(updateData, existingUser))
     if (failure) {
-      return res.status(failure.status).json({ msg: failure.msg })
-    }
-
-    if (typeof updateData.email === 'string') {
-      updateData.email = updateData.email.trim()
-      const taken = await userRegistry.exists({
-        email: updateData.email,
-        _id: { $ne: existingUser._id },
-      })
-      if (taken) {
-        return res.status(409).json({ msg: 'Another user already uses this email' })
-      }
-    }
-    if (updateData.firstName !== undefined || updateData.lastName !== undefined) {
-      const first = updateData.firstName ?? existingUser.firstName ?? ''
-      const last = updateData.lastName ?? existingUser.lastName ?? ''
-      updateData.name = `${first} ${last}`.trim()
+      return sendFailure(res, failure)
     }
 
     const changes = await compareUpdate(userRegistry, existingUser, updateData)
@@ -1147,37 +767,24 @@ const editUser = async (req, res) => {
 
     const changedFields = new Set(changes.map((change) => change.field))
     const isMove = [...changedFields].some((field) => MOVE_FIELDS.has(field))
-    if (isMove && !isConfirmed(body.confirmed)) {
+    if (moveNeedsConfirmation(isMove, body)) {
       return res.status(428).json({
         msg: 'Please confirm moving this user to the new company or store',
         code: 'CONFIRMATION_REQUIRED',
       })
     }
 
-    // Only fields that really changed are written.
-    const set = Object.fromEntries(
-      Object.entries(updateData).filter(([field]) => changedFields.has(field)),
+    const { update, scopeChanged } = buildUserUpdate(
+      updateData,
+      changedFields,
+      lastChangeOf(meta, loggedInUser, changes),
     )
-    set.lastChange = lastChangeOf(meta, loggedInUser, changes)
-    const update = { $set: set }
-    const scopeChanged = [...changedFields].some((field) => SCOPE_FIELDS.has(field))
-    if (scopeChanged) {
-      update.$inc = { tokenVersion: 1 }
-      update.$unset = { refreshToken: 1, refreshTokenExpiry: 1 }
-    }
 
     if (isMove) {
       await pinLeadsToOldScope(existingUser, changedFields)
     }
 
-    // Saved only if nobody changed the user since it was read.
-    const filter = { _id: existingUser._id }
-    if (existingUser.updatedAt) {
-      filter.updatedAt = existingUser.updatedAt
-    }
-    const updatedUser = await userRegistry
-      .findOneAndUpdate(filter, update, { new: true, runValidators: true })
-      .select(SAFE_USER_SELECT)
+    const updatedUser = await saveUserIfUnchanged(existingUser, update)
     if (!updatedUser) {
       return res.status(409).json({
         msg: 'This user was changed by someone else. Please reload and try again.',
@@ -1197,10 +804,7 @@ const editUser = async (req, res) => {
 
     return res.status(200).json({
       data: updatedUser,
-      msg: statusMessage(changedFields, updatedUser) ||
-        (scopeChanged
-          ? 'User updated. They must sign in again to use their new access.'
-          : 'Successfully updated user data'),
+      msg: editSuccessMessage(changedFields, updatedUser, scopeChanged),
     })
   } catch (error) {
     safeLog.error('Error updating user:', error)

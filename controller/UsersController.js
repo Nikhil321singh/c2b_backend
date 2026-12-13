@@ -12,6 +12,7 @@ import { canAccessCompany, isSubAdmin } from '../utils/companyAccess.js'
 const JWT_SECERET = process.env.JWT_SECERET
 const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || process.env.JWT_SECERET + '_refresh'
 const USER_AGENT_HEADER = 'user-agent'
+const SUPER_ADMIN_ROLE = 'Super Admin'
 
 const generateTokens = (user, store) => {
   const authToken = jwt.sign(
@@ -250,15 +251,15 @@ const updateUserStatus = async (req, res, next) => {
       users.findById(req.userId).select('role companyId assignedCompanies'),
       users.findById(req.body.id).select('role companyId'),
     ])
-    if (target?.role === 'Accounts User' && actor?.role !== 'Super Admin') {
+    if (target?.role === 'Accounts User' && actor?.role !== SUPER_ADMIN_ROLE) {
       return res.status(403).json({
         message: 'Only Super Admin can create, change or assign the Accounts User role',
       })
     }
     // Super Admin and Sub Admin accounts are managed by Super Admin only.
     if (
-      ['Super Admin', 'Sub Admin'].includes(target?.role) &&
-      actor?.role !== 'Super Admin'
+      [SUPER_ADMIN_ROLE, 'Sub Admin'].includes(target?.role) &&
+      actor?.role !== SUPER_ADMIN_ROLE
     ) {
       return res.status(403).json({
         message: 'Only Super Admin can create, change or assign the Sub Admin role',

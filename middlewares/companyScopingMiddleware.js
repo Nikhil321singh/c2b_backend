@@ -126,6 +126,22 @@ const companyScopingMiddleware = async (req, res, next) => {
   }
 }
 
+const STORE_FORBIDDEN_MESSAGE = 'Forbidden: You do not have access to this store'
+
+// True when a Sub Admin asks for a store of a company they are not assigned.
+const subAdminDeniedStore = async (scopeUser, requestedStoreId) => {
+  if (!requestedStoreId || !/^[a-f\d]{24}$/i.test(String(requestedStoreId))) {
+    return false
+  }
+  const store = await storeModel.findById(requestedStoreId).select('companyId').lean()
+  return Boolean(store) && !canAccessCompany(scopeUser, store.companyId)
+}
+
+const isAssignedStore = (assignedStores, requestedStoreId) =>
+  assignedStores.some(
+    (storeId) => storeId.toString() === requestedStoreId.toString()
+  )
+
 /**
  * Middleware to enforce store-level access control
  * Managers and Technicians can only access their assigned stores
@@ -144,29 +160,16 @@ const storeAccessMiddleware = async (req, res, next) => {
 
     // Sub Admin: any store of an assigned company.
     if (userRole === ROLES.SUB_ADMIN) {
-      if (requestedStoreId && /^[a-f\d]{24}$/i.test(String(requestedStoreId))) {
-        const store = await storeModel.findById(requestedStoreId).select('companyId').lean()
-        if (store && !canAccessCompany(req.scopeUser, store.companyId)) {
-          return res.status(403).json({
-            message: 'Forbidden: You do not have access to this store',
-          })
-        }
+      if (await subAdminDeniedStore(req.scopeUser, requestedStoreId)) {
+        return res.status(403).json({ message: STORE_FORBIDDEN_MESSAGE })
       }
       return next()
     }
 
     // Managers and Technicians can only access assigned stores
     if (userRole === 'Manager' || userRole === 'Technician') {
-      if (requestedStoreId) {
-        const hasAccess = assignedStores.some(
-          (storeId) => storeId.toString() === requestedStoreId.toString()
-        )
-
-        if (!hasAccess) {
-          return res.status(403).json({
-            message: 'Forbidden: You do not have access to this store',
-          })
-        }
+      if (requestedStoreId && !isAssignedStore(assignedStores, requestedStoreId)) {
+        return res.status(403).json({ message: STORE_FORBIDDEN_MESSAGE })
       }
       // Attach store filter for list queries
       req.storeFilter = { _id: { $in: assignedStores } }

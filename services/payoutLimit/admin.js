@@ -24,7 +24,6 @@ import {
   roundMoney,
   seesOnlyOwnRequests,
   storeScopeFilter,
-  toObjectId,
 } from './common.js'
 import { writeHistory } from './core.js'
 import { currentAlertLevel } from './alerts.js'
@@ -162,12 +161,17 @@ const pageOf = (query) => {
   return { limit, page, skip: (page - 1) * limit }
 }
 
+// Used + reserved amount of a limit, as a query expression.
+const USED_FIELD = '$usedAmount'
+const RESERVED_FIELD = '$reservedAmount'
+const committedExpr = () => ({ $add: [USED_FIELD, RESERVED_FIELD] })
+
 const STATUS_FILTERS = {
   // used up, low (80%+), expired, turned off
   low: (now) => ({
     enabled: true,
     $expr: {
-      $gte: [{ $add: ['$usedAmount', '$reservedAmount'] }, { $multiply: ['$limitAmount', 0.8] }],
+      $gte: [committedExpr(), { $multiply: ['$limitAmount', 0.8] }],
     },
     $or: [{ validUntil: null }, { validUntil: { $gte: now } }],
   }),
@@ -178,7 +182,7 @@ const STATUS_FILTERS = {
     $or: [
       { enabled: false },
       { validUntil: { $lt: now } },
-      { $expr: { $gte: [{ $add: ['$usedAmount', '$reservedAmount'] }, '$limitAmount'] } },
+      { $expr: { $gte: [committedExpr(), '$limitAmount'] } },
     ],
   }),
   off: () => ({ enabled: false }),
@@ -206,14 +210,14 @@ export const listStoreLimits = async ({ actorId, query = {} }) => {
     filter.updatedAt = updated
   }
   if (typeof query.search === 'string' && query.search.trim()) {
-    const stores = await storeModel
+    const matchedStores = await storeModel
       .find({ storeName: { $regex: escapeRegex(query.search.trim().slice(0, 50)), $options: 'i' } })
       .select('_id')
       .limit(500)
       .lean()
     filter.storeId = scope.storeId
-      ? { $in: scope.storeId.$in.filter((id) => stores.some((s) => String(s._id) === String(id))) }
-      : { $in: stores.map((s) => s._id) }
+      ? { $in: scope.storeId.$in.filter((id) => matchedStores.some((s) => String(s._id) === String(id))) }
+      : { $in: matchedStores.map((s) => s._id) }
   }
   const { limit, page, skip } = pageOf(query)
   const [rows, total] = await Promise.all([
@@ -252,6 +256,26 @@ const asBoolean = (value, fallback) => {
   return fallback
 }
 
+// "2026-12-14" -> 20261214, so days compare as numbers.
+const dayNumber = (day) => Number(day.replaceAll('-', ''))
+
+// The "valid until" date from the form; the saved one when not sent.
+const readValidUntil = (value, existing) => {
+  if (value === undefined) {
+    return existing?.validUntil ?? null
+  }
+  if (value === null || value === '') {
+    return null
+  }
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new PayoutLimitError('Valid until must be a date (YYYY-MM-DD), or empty for no expiry', 422)
+  }
+  if (dayNumber(value) < dayNumber(todayInIndia())) {
+    throw new PayoutLimitError('Valid until must be today or a later date. Leave it empty for no expiry.', 422)
+  }
+  return endOfIndiaDay(value)
+}
+
 // Checks the form values. Returns the new settings.
 const readLimitInput = (body, existing) => {
   const enabled = asBoolean(body.enabled, existing?.enabled ?? false)
@@ -262,18 +286,7 @@ const readLimitInput = (body, existing) => {
   if (enabled && limitAmount <= 0) {
     throw new PayoutLimitError('Enter a limit amount greater than ₹0 to turn the limit on', 422)
   }
-  let validUntil = existing?.validUntil ?? null
-  if (body.validUntil !== undefined) {
-    if (body.validUntil === null || body.validUntil === '') {
-      validUntil = null
-    } else if (typeof body.validUntil !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.validUntil)) {
-      throw new PayoutLimitError('Valid until must be a date (YYYY-MM-DD), or empty for no expiry', 422)
-    } else if (body.validUntil < todayInIndia()) {
-      throw new PayoutLimitError('Valid until must be today or a later date. Leave it empty for no expiry.', 422)
-    } else {
-      validUntil = endOfIndiaDay(body.validUntil)
-    }
-  }
+  const validUntil = readValidUntil(body.validUntil, existing)
   const alertsIn = body.alerts || {}
   const days = Number(alertsIn.nearExpiryDays ?? existing?.alerts?.nearExpiryDays ?? DEFAULT_ALERTS.nearExpiryDays)
   if (!Number.isInteger(days) || days < 0 || days > 60) {
@@ -299,6 +312,53 @@ const auditShape = (limit) => ({
   alertAt90: limit?.alerts?.at90 ?? DEFAULT_ALERTS.at90,
   nearExpiryDays: limit?.alerts?.nearExpiryDays ?? DEFAULT_ALERTS.nearExpiryDays,
 })
+
+const createLimit = async ({ store, next, alertLevel, actor, lastChange }) => {
+  try {
+    return (
+      await StorePayoutLimit.create({
+        storeId: store._id,
+        companyId: store.companyId,
+        ...next,
+        alertState: { level: alertLevel },
+        updatedBy: actor._id,
+        lastChange,
+      })
+    ).toObject()
+  } catch (error) {
+    if (error?.code === 11000) {
+      throw new PayoutLimitError('This limit was just saved by someone else. Please reload and try again.', 409)
+    }
+    throw error
+  }
+}
+
+// Saved only if usage has not grown past the new amount meanwhile.
+const updateLimit = async (existing, { store, next, alertLevel, actor, lastChange }) => {
+  const saved = await StorePayoutLimit.findOneAndUpdate(
+    {
+      _id: existing._id,
+      $expr: { $gte: [next.limitAmount, committedExpr()] },
+    },
+    {
+      $set: {
+        ...next,
+        companyId: store.companyId,
+        'alertState.level': alertLevel,
+        updatedBy: actor._id,
+        lastChange,
+      },
+    },
+    { new: true },
+  ).lean()
+  if (!saved) {
+    throw new PayoutLimitError(
+      'Usage changed while saving and is now higher than the new limit. Please reload and try again.',
+      409,
+    )
+  }
+  return saved
+}
 
 export const setStoreLimit = async ({ actorId, storeId, body = {}, req }) => {
   const actor = await loadActor(actorId)
@@ -331,50 +391,10 @@ export const setStoreLimit = async ({ actorId, storeId, body = {}, req }) => {
 
   const lastChange = lastChangeOf(meta, actor, changes)
   const alertLevel = currentAlertLevel({ ...existing, ...next })
-  let saved
-  if (!existing) {
-    try {
-      saved = (
-        await StorePayoutLimit.create({
-          storeId: store._id,
-          companyId: store.companyId,
-          ...next,
-          alertState: { level: alertLevel },
-          updatedBy: actor._id,
-          lastChange,
-        })
-      ).toObject()
-    } catch (error) {
-      if (error?.code === 11000) {
-        throw new PayoutLimitError('This limit was just saved by someone else. Please reload and try again.', 409)
-      }
-      throw error
-    }
-  } else {
-    // Saved only if usage has not grown past the new amount meanwhile.
-    saved = await StorePayoutLimit.findOneAndUpdate(
-      {
-        _id: existing._id,
-        $expr: { $gte: [next.limitAmount, { $add: ['$usedAmount', '$reservedAmount'] }] },
-      },
-      {
-        $set: {
-          ...next,
-          companyId: store.companyId,
-          'alertState.level': alertLevel,
-          updatedBy: actor._id,
-          lastChange,
-        },
-      },
-      { new: true },
-    ).lean()
-    if (!saved) {
-      throw new PayoutLimitError(
-        'Usage changed while saving and is now higher than the new limit. Please reload and try again.',
-        409,
-      )
-    }
-  }
+  const saveArgs = { store, next, alertLevel, actor, lastChange }
+  const saved = existing
+    ? await updateLimit(existing, saveArgs)
+    : await createLimit(saveArgs)
 
   await writeHistory(saved, {
     type: HISTORY_TYPES.SET,

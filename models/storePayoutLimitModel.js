@@ -43,6 +43,6 @@ const storePayoutLimitSchema = new Schema(
 
 storePayoutLimitSchema.index({ enabled: 1, validUntil: 1 })
 
-const StorePayoutLimit = mongoose.model('storepayoutlimits', storePayoutLimitSchema)
+const storePayoutLimitModel = mongoose.model('storepayoutlimits', storePayoutLimitSchema)
 
-export default StorePayoutLimit
+export default storePayoutLimitModel
