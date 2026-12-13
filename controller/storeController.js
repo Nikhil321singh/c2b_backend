@@ -217,10 +217,50 @@ const checkStoreCompanyChange = async (req, existingStore) => {
   if (users > 0 || storeLeads > 0) {
     return {
       status: 409,
-      message: `This store has ${users} user(s) and ${storeLeads} lead(s), so it stays with its company. Move the users to another store, or create a new store in the other company.`,
+      message:
+        `This store has ${users} user(s) and ${storeLeads} lead(s), so it stays with its company. ` +
+        'Move the users to another store, or create a new store in the other company.',
     }
   }
   return null
+}
+
+// A change that needs a permission or a confirmation first. Null when none.
+const storeChangeRefusal = (req, changedFields, confirmed) => {
+  // The form always sends the payout block: refuse only a real change.
+  if (changedFields.has('payoutSettings') && !PAYOUT_CONFIGURATION_ROLES.has(req.userRole)) {
+    return { status: 403, body: { message: 'Payout configuration permission required' } }
+  }
+  if (changedFields.has('companyId') && !confirmed) {
+    return {
+      status: 428,
+      body: {
+        message: 'Please confirm moving this store to the new company',
+        code: 'CONFIRMATION_REQUIRED',
+      },
+    }
+  }
+  return null
+}
+
+// Writes only the fields that changed, and only if nobody changed the store
+// since it was read. Resolves null when someone else did.
+const saveStoreIfUnchanged = (req, existingStore, changedFields, meta, changes) => {
+  const set = Object.fromEntries(
+    Object.entries(req.body).filter(([field]) => changedFields.has(field)),
+  )
+  set.updatedBy = req.userId
+  set.lastChange = lastChangeOf(meta, storeActorOf(req), changes)
+
+  const filter = { _id: existingStore._id }
+  if (existingStore.updatedAt) {
+    filter.updatedAt = existingStore.updatedAt
+  }
+  return storeModel.findOneAndUpdate(
+    filter,
+    { $set: set },
+    { new: true, runValidators: true },
+  )
 }
 
 const update = async (req, res) => {
@@ -266,36 +306,13 @@ const update = async (req, res) => {
     }
     const changedFields = new Set(changes.map((change) => change.field))
 
-    // The form always sends the payout block: refuse only a real change.
-    if (changedFields.has('payoutSettings') && !PAYOUT_CONFIGURATION_ROLES.has(req.userRole)) {
-      return res
-        .status(403)
-        .json({ message: 'Payout configuration permission required' })
+    const refusal = storeChangeRefusal(req, changedFields, confirmed)
+    if (refusal) {
+      return res.status(refusal.status).json(refusal.body)
     }
     const isMove = changedFields.has('companyId')
-    if (isMove && !confirmed) {
-      return res.status(428).json({
-        message: 'Please confirm moving this store to the new company',
-        code: 'CONFIRMATION_REQUIRED',
-      })
-    }
 
-    const set = Object.fromEntries(
-      Object.entries(req.body).filter(([field]) => changedFields.has(field)),
-    )
-    set.updatedBy = req.userId
-    set.lastChange = lastChangeOf(meta, storeActorOf(req), changes)
-
-    // Saved only if nobody changed the store since it was read.
-    const filter = { _id: existingStore._id }
-    if (existingStore.updatedAt) {
-      filter.updatedAt = existingStore.updatedAt
-    }
-    const result = await storeModel.findOneAndUpdate(
-      filter,
-      { $set: set },
-      { new: true, runValidators: true },
-    )
+    const result = await saveStoreIfUnchanged(req, existingStore, changedFields, meta, changes)
     if (!result) {
       return res.status(409).json({
         message: 'This store was changed by someone else. Please reload and try again.',

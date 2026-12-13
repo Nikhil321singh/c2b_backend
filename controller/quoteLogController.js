@@ -146,22 +146,26 @@ const getDateRange = (range) => {
   return { $gte: start, $lte: end }
 }
 
+// Sub Admin: the stores of the assigned companies; a picked store only if
+// it belongs to one of them.
+const subAdminStoreFilter = (req, storeId) => {
+  const allowed = (req.companyStoreIds || []).map((id) => String(id))
+  if (storeId) {
+    return allowed.includes(String(storeId))
+      ? new mongoose.Types.ObjectId(storeId)
+      : { $in: [] }
+  }
+  return { $in: allowed.map((id) => new mongoose.Types.ObjectId(id)) }
+}
+
 // Helper to build store filter based on user role
 const buildStoreIdFilter = (authenticatedUser, req, storeId, isSuperAdmin) => {
   if (isSuperAdmin) {
     return storeId ? new mongoose.Types.ObjectId(storeId) : null
   }
 
-  // Sub Admin: the stores of the assigned companies; a picked store only if
-  // it belongs to one of them.
   if (isSubAdmin(authenticatedUser)) {
-    const allowed = (req.companyStoreIds || []).map((id) => String(id))
-    if (storeId) {
-      return allowed.includes(String(storeId))
-        ? new mongoose.Types.ObjectId(storeId)
-        : { $in: [] }
-    }
-    return { $in: allowed.map((id) => new mongoose.Types.ObjectId(id)) }
+    return subAdminStoreFilter(req, storeId)
   }
 
   const isCompanyAdmin = authenticatedUser.role === ROLES.COMPANY_ADMIN

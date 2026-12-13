@@ -165,6 +165,8 @@ const canConfigureCompany = (req, companyId) =>
   req.userRole === ROLES.SUPER_ADMIN ||
   (isSubAdmin(req.scopeUser) && canAccessCompany(req.scopeUser, companyId))
 
+const SUPER_ADMIN_ONLY_COMPANIES = 'Only Super Admin can create or delete companies'
+
 const create = async (req, res) => {
   const userId = req.userId
 
@@ -173,7 +175,7 @@ const create = async (req, res) => {
     if (isSubAdmin(req.scopeUser)) {
       return res.status(403).json({
         success: false,
-        message: 'Only Super Admin can create or delete companies',
+        message: SUPER_ADMIN_ONLY_COMPANIES,
       })
     }
     // Validate company data
@@ -272,6 +274,36 @@ const actorOf = (req) => ({
   name: req.scopeUser?.name,
 })
 
+// Check company scoping - only SuperAdmin can update other companies
+// (Sub Admin: any of the assigned companies)
+const canUpdateCompany = (req, exists) => {
+  const sameCompany = isSubAdmin(req.scopeUser)
+    ? canAccessCompany(req.scopeUser, exists._id)
+    : exists._id.toString() === req.userCompanyId.toString()
+  return req.userRole === ROLES.SUPER_ADMIN || sameCompany
+}
+
+// Writes only the fields that changed, and only if nobody changed the
+// company since it was read. Resolves null when someone else did.
+const saveCompanyIfUnchanged = (req, exists, before, meta, changes) => {
+  const changedFields = new Set(changes.map((change) => change.field))
+  const set = Object.fromEntries(
+    Object.entries(req.body).filter(([field]) => changedFields.has(field)),
+  )
+  set.updatedBy = req.userId
+  set.lastChange = lastChangeOf(meta, actorOf(req), changes)
+
+  const filter = { _id: exists._id }
+  if (before.updatedAt) {
+    filter.updatedAt = before.updatedAt
+  }
+  return companyModel.findOneAndUpdate(
+    filter,
+    { $set: set },
+    { new: true, runValidators: true },
+  )
+}
+
 const update = async (req, res) => {
   const companyId = req.body._id || req.body.id
 
@@ -282,12 +314,7 @@ const update = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Company not found' })
     }
 
-    // Check company scoping - only SuperAdmin can update other companies
-    // (Sub Admin: any of the assigned companies)
-    const sameCompany = isSubAdmin(req.scopeUser)
-      ? canAccessCompany(req.scopeUser, exists._id)
-      : exists._id.toString() === req.userCompanyId.toString()
-    if (req.userRole !== ROLES.SUPER_ADMIN && !sameCompany) {
+    if (!canUpdateCompany(req, exists)) {
       return res
         .status(403)
         .json({ success: false, message: 'Forbidden: Cannot update another company' })
@@ -334,23 +361,7 @@ const update = async (req, res) => {
       return res.status(200).json({ message: 'No changes to save', result: before })
     }
 
-    const changedFields = new Set(changes.map((change) => change.field))
-    const set = Object.fromEntries(
-      Object.entries(req.body).filter(([field]) => changedFields.has(field)),
-    )
-    set.updatedBy = req.userId
-    set.lastChange = lastChangeOf(meta, actorOf(req), changes)
-
-    // Saved only if nobody changed the company since it was read.
-    const filter = { _id: exists._id }
-    if (before.updatedAt) {
-      filter.updatedAt = before.updatedAt
-    }
-    const result = await companyModel.findOneAndUpdate(
-      filter,
-      { $set: set },
-      { new: true, runValidators: true },
-    )
+    const result = await saveCompanyIfUnchanged(req, exists, before, meta, changes)
     if (!result) {
       return res.status(409).json({
         success: false,
@@ -383,7 +394,7 @@ const deleteById = async (req, res) => {
     if (isSubAdmin(req.scopeUser)) {
       return res.status(403).json({
         success: false,
-        message: 'Only Super Admin can create or delete companies',
+        message: SUPER_ADMIN_ONLY_COMPANIES,
       })
     }
     const result = await companyModel.findByIdAndDelete({
@@ -469,6 +480,21 @@ const buildPricingStatusFilter = async (pricingStatus, existingQueryId) => {
   return { $in: [] }
 }
 
+const applyPricingStatusFilter = async (query, pricingStatus) => {
+  if (query._id && query._id.$in) {
+    // Sub Admin: a pricing filter narrows the assigned list further.
+    const pricingFilter = await buildPricingStatusFilter(pricingStatus, null)
+    if (pricingFilter) {
+      query.$and = [{ _id: pricingFilter }]
+    }
+  } else {
+    const pricingFilter = await buildPricingStatusFilter(pricingStatus, query._id)
+    if (pricingFilter) {
+      query._id = pricingFilter
+    }
+  }
+}
+
 const findAll = async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 10
@@ -497,18 +523,7 @@ const findAll = async (req, res) => {
       query.status = req.query.status
     }
 
-    if (query._id && query._id.$in) {
-      // Sub Admin: a pricing filter narrows the assigned list further.
-      const pricingFilter = await buildPricingStatusFilter(req.query.pricing_status, null)
-      if (pricingFilter) {
-        query.$and = [{ _id: pricingFilter }]
-      }
-    } else {
-      const pricingFilter = await buildPricingStatusFilter(req.query.pricing_status, query._id)
-      if (pricingFilter) {
-        query._id = pricingFilter
-      }
-    }
+    await applyPricingStatusFilter(query, req.query.pricing_status)
 
     const result = await companyModel
       .find(query)
@@ -643,7 +658,7 @@ const uploadData = async (req, res) => {
     if (isSubAdmin(req.scopeUser)) {
       return res.status(403).json({
         success: false,
-        message: 'Only Super Admin can create or delete companies',
+        message: SUPER_ADMIN_ONLY_COMPANIES,
       })
     }
     const updated = []

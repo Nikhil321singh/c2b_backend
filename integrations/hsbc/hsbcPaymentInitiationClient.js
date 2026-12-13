@@ -439,6 +439,26 @@ const transactionStatusBlocks = (xml) =>
 // A pain.002 may report PART for a batch containing mixed transaction outcomes;
 // in that case only the transaction matching our original instruction may drive
 // the payout state.
+// The status block of the expected transaction; with no id given, the only
+// block when there is exactly one.
+const findTransactionBlock = (blocks, expectedTransactionId) => {
+  if (expectedTransactionId) {
+    return blocks.find((block) =>
+      [extractTag(block, 'OrgnlInstrId'), extractTag(block, 'OrgnlEndToEndId')]
+        .filter(Boolean)
+        .includes(String(expectedTransactionId)),
+    )
+  }
+  return blocks.length === 1 ? blocks[0] : ''
+}
+
+const transactionStatusOf = (raw, blocks, matchedBlock, expectedTransactionId) => {
+  if (matchedBlock) {
+    return extractTag(matchedBlock, 'TxSts')
+  }
+  return !expectedTransactionId && blocks.length === 0 ? extractTag(raw, 'TxSts') : ''
+}
+
 export const parsePaymentResponse = (data, expectedTransactionId = '') => {
   if (data && typeof data === 'object' && data.statusCode) {
     const statusClassification = classifyIsoStatus(data.statusCode)
@@ -453,20 +473,13 @@ export const parsePaymentResponse = (data, expectedTransactionId = '') => {
   const raw = String(data || '')
   const groupStatusCode = extractTag(raw, 'GrpSts')
   const blocks = transactionStatusBlocks(raw)
-  const matchedBlock = expectedTransactionId
-    ? blocks.find((block) =>
-        [extractTag(block, 'OrgnlInstrId'), extractTag(block, 'OrgnlEndToEndId')]
-          .filter(Boolean)
-          .includes(String(expectedTransactionId)),
-      )
-    : blocks.length === 1
-      ? blocks[0]
-      : ''
-  const transactionStatusCode = matchedBlock
-    ? extractTag(matchedBlock, 'TxSts')
-    : !expectedTransactionId && blocks.length === 0
-      ? extractTag(raw, 'TxSts')
-      : ''
+  const matchedBlock = findTransactionBlock(blocks, expectedTransactionId)
+  const transactionStatusCode = transactionStatusOf(
+    raw,
+    blocks,
+    matchedBlock,
+    expectedTransactionId,
+  )
   const statusCode = transactionStatusCode || groupStatusCode
   const classification = classifyIsoStatus(statusCode)
   return {

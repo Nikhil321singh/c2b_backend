@@ -2,6 +2,19 @@ import mongoose from 'mongoose'
 import { isSubAdmin } from '../utils/companyAccess.js'
 import { safeLog } from '../utils/piiMasking.js'
 
+// Optional region / store name filters from the query.
+const applyRegionStoreFilters = (filters, query) => {
+  const qregion = query.region?.trim()
+  const qstoreName = query.storeName?.trim()
+  if (qregion) {
+    filters['storeData.region'] = qregion
+  }
+  if (qstoreName) {
+    filters['storeData.storeName'] = qstoreName
+  }
+  return filters
+}
+
 /**
  * Build store filter based on user role
  */
@@ -11,36 +24,20 @@ export function buildStoreFilter(user, req) {
 
   // Super Admin - optional filters
   if (isSuperAdmin) {
-    const filters = {}
-    const qregion = req.query.region?.trim()
-    const qstoreName = req.query.storeName?.trim()
-
-    if (qregion) {
-      filters['storeData.region'] = qregion
-    }
-    if (qstoreName) {
-      filters['storeData.storeName'] = qstoreName
-    }
-    return filters
+    return applyRegionStoreFilters({}, req.query)
   }
 
   // Sub Admin - stores of the assigned companies, plus the optional
   // region / store filters Super Admin has.
   if (isSubAdmin(user)) {
-    const filters = {
-      'storeData._id': {
-        $in: (req.companyStoreIds || []).map((id) => new mongoose.Types.ObjectId(id)),
+    return applyRegionStoreFilters(
+      {
+        'storeData._id': {
+          $in: (req.companyStoreIds || []).map((id) => new mongoose.Types.ObjectId(id)),
+        },
       },
-    }
-    const qregion = req.query.region?.trim()
-    const qstoreName = req.query.storeName?.trim()
-    if (qregion) {
-      filters['storeData.region'] = qregion
-    }
-    if (qstoreName) {
-      filters['storeData.storeName'] = qstoreName
-    }
-    return filters
+      req.query,
+    )
   }
 
   // Company Admin - company stores only

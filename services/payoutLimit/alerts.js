@@ -138,46 +138,58 @@ export const alertBlockedSale = (limitId, amount) =>
   })
 
 // Near-expiry and expired alerts, once per validity date. Run by the job.
+// Whether a limit's date has passed or is near. Null when no alert is due.
+const expiryStateOf = (limit, now) => {
+  const until = new Date(limit.validUntil)
+  const days = Number(limit.alerts?.nearExpiryDays || 0)
+  const expired = until < now
+  const soon = !expired && days > 0 && until - now <= days * 24 * 60 * 60 * 1000
+  if (!expired && !soon) {
+    return null
+  }
+  const stateKey = expired ? 'alertState.expiredFor' : 'alertState.nearExpiryFor'
+  return { until, expired, stateKey }
+}
+
+// Sends the expiry alert for one limit. Resolves true when it was sent.
+const sendExpiryAlert = (limit, { until, expired }, now) =>
+  guard('expiry', async () => {
+    const store = await storeOf(limit.storeId)
+    if (!store) {
+      return false
+    }
+    const balance = balanceOf(limit, now)
+    await send(await userIds(watcherQuery(store)), {
+      companyId: store.companyId,
+      type: NOTIFICATION_TYPES.PAYOUT_LIMIT_EXPIRY,
+      title: expired
+        ? `Payout limit expired: ${store.storeName}`
+        : `Payout limit expires on ${formatDate(until)}: ${store.storeName}`,
+      body: expired
+        ? `New payouts are blocked. The unused ${formatInr(balance.availableAmount)} is kept and works again when Super Admin sets a new date.`
+        : `${formatInr(balance.availableAmount)} still available. Ask Super Admin to extend the date if the store needs it longer.`,
+      entityType: ENTITY_LIMIT,
+      entityId: store._id,
+    })
+    return true
+  })
+
 export const alertExpiryForAll = async (now = new Date()) => {
   let sent = 0
   const limits = await StorePayoutLimit.find({ enabled: true, validUntil: { $ne: null } }).lean()
   for (const limit of limits) {
-    const until = new Date(limit.validUntil)
-    const days = Number(limit.alerts?.nearExpiryDays || 0)
-    const expired = until < now
-    const soon = !expired && days > 0 && until - now <= days * 24 * 60 * 60 * 1000
-    const stateKey = expired ? 'alertState.expiredFor' : 'alertState.nearExpiryFor'
-    if (!expired && !soon) {
+    const state = expiryStateOf(limit, now)
+    if (!state) {
       continue
     }
     // Once per validity date: a new date makes the alert due again.
     const claimed = await StorePayoutLimit.findOneAndUpdate(
-      { _id: limit._id, validUntil: limit.validUntil, [stateKey]: { $ne: limit.validUntil } },
-      { $set: { [stateKey]: limit.validUntil } },
+      { _id: limit._id, validUntil: limit.validUntil, [state.stateKey]: { $ne: limit.validUntil } },
+      { $set: { [state.stateKey]: limit.validUntil } },
     )
-    if (!claimed) {
-      continue
-    }
-    await guard('expiry', async () => {
-      const store = await storeOf(limit.storeId)
-      if (!store) {
-        return
-      }
-      const balance = balanceOf(limit, now)
-      await send(await userIds(watcherQuery(store)), {
-        companyId: store.companyId,
-        type: NOTIFICATION_TYPES.PAYOUT_LIMIT_EXPIRY,
-        title: expired
-          ? `Payout limit expired: ${store.storeName}`
-          : `Payout limit expires on ${formatDate(until)}: ${store.storeName}`,
-        body: expired
-          ? `New payouts are blocked. The unused ${formatInr(balance.availableAmount)} is kept and works again when Super Admin sets a new date.`
-          : `${formatInr(balance.availableAmount)} still available. Ask Super Admin to extend the date if the store needs it longer.`,
-        entityType: ENTITY_LIMIT,
-        entityId: store._id,
-      })
+    if (claimed && (await sendExpiryAlert(limit, state, now))) {
       sent += 1
-    })
+    }
   }
   return sent
 }

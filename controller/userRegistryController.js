@@ -1049,45 +1049,141 @@ const statusMessage = (changedFields, updatedUser) => {
     : 'User is now active and can log in again.'
 }
 
+// Loads the user being edited and the editor, and runs the first checks.
+// Returns { failure } or { existingUser, loggedInUser }.
+const loadEditUsers = async (body, actorId) => {
+  const { userID } = body
+  if (!userID || typeof userID !== 'string' || !mongoose.Types.ObjectId.isValid(userID)) {
+    return { failure: { status: 422, msg: 'Valid userID is required' } }
+  }
+
+  const existingUser = await userRegistry.findById(userID).select(EDIT_TARGET_SELECT).lean()
+  if (!existingUser) {
+    return { failure: { status: 404, msg: 'User not found, failed to update data' } }
+  }
+
+  const loggedInUser = await userRegistry
+    .findById(actorId)
+    .select('name role companyId assignedCompanies assignedStores')
+    .lean()
+  if (!loggedInUser) {
+    return { failure: { status: 403, msg: ERROR_MSGS.FORBIDDEN_USER_NOT_FOUND } }
+  }
+
+  const permissionError = checkEditPermission(loggedInUser, existingUser)
+  if (permissionError) {
+    return { failure: { status: 403, msg: permissionError } }
+  }
+
+  if (body.password !== undefined) {
+    return { failure: { status: 422, msg: 'Password cannot be changed here' } }
+  }
+  return { existingUser, loggedInUser }
+}
+
+// Editors other than Super Admin / Sub Admin may change contact fields only.
+const checkRefusedChanges = async (fullEditor, existingUser, body) => {
+  if (fullEditor) {
+    return null
+  }
+  const refused = await refusedChanges(existingUser, body)
+  return refused.length
+    ? { status: 403, msg: `You are not allowed to change: ${refused.join(', ')}` }
+    : null
+}
+
+// Active / inactive status. Returns a failure, or null after setting it.
+const applyStatusChange = (body, existingUser, loggedInUser, updateData) => {
+  if (body.status === undefined) {
+    return null
+  }
+  const status = readStatusValue(body.status)
+  if (status === undefined) {
+    return { status: 422, msg: 'Status must be active (true) or inactive (false)' }
+  }
+  const ownAccount = String(existingUser._id) === String(loggedInUser._id)
+  if (ownAccount && status === false && existingUser.status !== false) {
+    return { status: 403, msg: 'You cannot make your own account inactive' }
+  }
+  updateData.status = status
+  return null
+}
+
+// Trims the email (it must be free) and rebuilds the full name.
+const normaliseContactFields = async (updateData, existingUser) => {
+  if (typeof updateData.email === 'string') {
+    updateData.email = updateData.email.trim()
+    const taken = await userRegistry.exists({
+      email: updateData.email,
+      _id: { $ne: existingUser._id },
+    })
+    if (taken) {
+      return { status: 409, msg: 'Another user already uses this email' }
+    }
+  }
+  if (updateData.firstName !== undefined || updateData.lastName !== undefined) {
+    const first = updateData.firstName ?? existingUser.firstName ?? ''
+    const last = updateData.lastName ?? existingUser.lastName ?? ''
+    updateData.name = `${first} ${last}`.trim()
+  }
+  return null
+}
+
+// Only fields that really changed are written. A change of access signs
+// the user out.
+const buildUserUpdate = (updateData, changedFields, lastChange) => {
+  const set = Object.fromEntries(
+    Object.entries(updateData).filter(([field]) => changedFields.has(field)),
+  )
+  set.lastChange = lastChange
+  const update = { $set: set }
+  const scopeChanged = [...changedFields].some((field) => SCOPE_FIELDS.has(field))
+  if (scopeChanged) {
+    update.$inc = { tokenVersion: 1 }
+    update.$unset = { refreshToken: 1, refreshTokenExpiry: 1 }
+  }
+  return { update, scopeChanged }
+}
+
+// Saved only if nobody changed the user since it was read.
+const saveUserIfUnchanged = (existingUser, update) => {
+  const filter = { _id: existingUser._id }
+  if (existingUser.updatedAt) {
+    filter.updatedAt = existingUser.updatedAt
+  }
+  return userRegistry
+    .findOneAndUpdate(filter, update, { new: true, runValidators: true })
+    .select(SAFE_USER_SELECT)
+}
+
+const editSuccessMessage = (changedFields, updatedUser, scopeChanged) =>
+  statusMessage(changedFields, updatedUser) ||
+  (scopeChanged
+    ? 'User updated. They must sign in again to use their new access.'
+    : 'Successfully updated user data')
+
+const sendFailure = (res, failure) => res.status(failure.status).json({ msg: failure.msg })
+
+// Super Admin / Sub Admin may change every field; others contact fields only.
+const editableFields = (fullEditor) =>
+  fullEditor ? [...CONTACT_EDIT_FIELDS, ...PRIVILEGED_EDIT_FIELDS] : CONTACT_EDIT_FIELDS
+
+// A company / store move must be confirmed first.
+const moveNeedsConfirmation = (isMove, body) => isMove && !isConfirmed(body.confirmed)
+
 const editUser = async (req, res) => {
   try {
     const body = req.body || {}
-    const { userID } = body
-
-    if (!userID || typeof userID !== 'string' || !mongoose.Types.ObjectId.isValid(userID)) {
-      return res.status(422).json({ msg: 'Valid userID is required' })
+    const loaded = await loadEditUsers(body, req.userId)
+    if (loaded.failure) {
+      return sendFailure(res, loaded.failure)
     }
-
-    const existingUser = await userRegistry.findById(userID).select(EDIT_TARGET_SELECT).lean()
-    if (!existingUser) {
-      return res.status(404).json({ msg: 'User not found, failed to update data' })
-    }
-
-    const loggedInUser = await userRegistry
-      .findById(req.userId)
-      .select('name role companyId assignedCompanies assignedStores')
-      .lean()
-    if (!loggedInUser) {
-      return res.status(403).json({ msg: ERROR_MSGS.FORBIDDEN_USER_NOT_FOUND })
-    }
-
-    const permissionError = checkEditPermission(loggedInUser, existingUser)
-    if (permissionError) {
-      return res.status(403).json({ msg: permissionError })
-    }
-
-    if (body.password !== undefined) {
-      return res.status(422).json({ msg: 'Password cannot be changed here' })
-    }
+    const { existingUser, loggedInUser } = loaded
 
     const fullEditor = loggedInUser.role === superAdmin || isSubAdmin(loggedInUser)
-    if (!fullEditor) {
-      const refused = await refusedChanges(existingUser, body)
-      if (refused.length) {
-        return res
-          .status(403)
-          .json({ msg: `You are not allowed to change: ${refused.join(', ')}` })
-      }
+    const refusal = await checkRefusedChanges(fullEditor, existingUser, body)
+    if (refusal) {
+      return sendFailure(res, refusal)
     }
 
     const meta = readChangeMeta(body)
@@ -1097,47 +1193,21 @@ const editUser = async (req, res) => {
 
     const updateData = pickFields(
       body,
-      fullEditor ? [...CONTACT_EDIT_FIELDS, ...PRIVILEGED_EDIT_FIELDS] : CONTACT_EDIT_FIELDS,
+      editableFields(fullEditor),
     )
 
-    if (body.status !== undefined) {
-      const status = readStatusValue(body.status)
-      if (status === undefined) {
-        return res.status(422).json({ msg: 'Status must be active (true) or inactive (false)' })
-      }
-      const ownAccount = String(existingUser._id) === String(loggedInUser._id)
-      if (ownAccount && status === false && existingUser.status !== false) {
-        return res.status(403).json({ msg: 'You cannot make your own account inactive' })
-      }
-      updateData.status = status
-    }
-
     const failure =
+      applyStatusChange(body, existingUser, loggedInUser, updateData) ||
       (await checkEditRole(loggedInUser, existingUser, updateData, body)) ||
       (await checkCompanyMove(loggedInUser, existingUser, updateData, body)) ||
       (await checkEditStores(
         loggedInUser,
         updateData,
         updateData.companyId || existingUser.companyId,
-      ))
+      )) ||
+      (await normaliseContactFields(updateData, existingUser))
     if (failure) {
-      return res.status(failure.status).json({ msg: failure.msg })
-    }
-
-    if (typeof updateData.email === 'string') {
-      updateData.email = updateData.email.trim()
-      const taken = await userRegistry.exists({
-        email: updateData.email,
-        _id: { $ne: existingUser._id },
-      })
-      if (taken) {
-        return res.status(409).json({ msg: 'Another user already uses this email' })
-      }
-    }
-    if (updateData.firstName !== undefined || updateData.lastName !== undefined) {
-      const first = updateData.firstName ?? existingUser.firstName ?? ''
-      const last = updateData.lastName ?? existingUser.lastName ?? ''
-      updateData.name = `${first} ${last}`.trim()
+      return sendFailure(res, failure)
     }
 
     const changes = await compareUpdate(userRegistry, existingUser, updateData)
@@ -1147,37 +1217,24 @@ const editUser = async (req, res) => {
 
     const changedFields = new Set(changes.map((change) => change.field))
     const isMove = [...changedFields].some((field) => MOVE_FIELDS.has(field))
-    if (isMove && !isConfirmed(body.confirmed)) {
+    if (moveNeedsConfirmation(isMove, body)) {
       return res.status(428).json({
         msg: 'Please confirm moving this user to the new company or store',
         code: 'CONFIRMATION_REQUIRED',
       })
     }
 
-    // Only fields that really changed are written.
-    const set = Object.fromEntries(
-      Object.entries(updateData).filter(([field]) => changedFields.has(field)),
+    const { update, scopeChanged } = buildUserUpdate(
+      updateData,
+      changedFields,
+      lastChangeOf(meta, loggedInUser, changes),
     )
-    set.lastChange = lastChangeOf(meta, loggedInUser, changes)
-    const update = { $set: set }
-    const scopeChanged = [...changedFields].some((field) => SCOPE_FIELDS.has(field))
-    if (scopeChanged) {
-      update.$inc = { tokenVersion: 1 }
-      update.$unset = { refreshToken: 1, refreshTokenExpiry: 1 }
-    }
 
     if (isMove) {
       await pinLeadsToOldScope(existingUser, changedFields)
     }
 
-    // Saved only if nobody changed the user since it was read.
-    const filter = { _id: existingUser._id }
-    if (existingUser.updatedAt) {
-      filter.updatedAt = existingUser.updatedAt
-    }
-    const updatedUser = await userRegistry
-      .findOneAndUpdate(filter, update, { new: true, runValidators: true })
-      .select(SAFE_USER_SELECT)
+    const updatedUser = await saveUserIfUnchanged(existingUser, update)
     if (!updatedUser) {
       return res.status(409).json({
         msg: 'This user was changed by someone else. Please reload and try again.',
@@ -1197,10 +1254,7 @@ const editUser = async (req, res) => {
 
     return res.status(200).json({
       data: updatedUser,
-      msg: statusMessage(changedFields, updatedUser) ||
-        (scopeChanged
-          ? 'User updated. They must sign in again to use their new access.'
-          : 'Successfully updated user data'),
+      msg: editSuccessMessage(changedFields, updatedUser, scopeChanged),
     })
   } catch (error) {
     safeLog.error('Error updating user:', error)

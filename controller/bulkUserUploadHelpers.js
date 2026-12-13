@@ -163,23 +163,23 @@ export const buildLookupMaps = async (loggedInUser) => {
 
   const isSub = loggedInUser.role === roleSubAdmin
   const subCompanies = { $in: loggedInUser.assignedCompanies || [] }
+  // The companies the uploader may use: Sub Admin the assigned ones, other
+  // non-Super-Admin users their own; null means every company.
+  let allowedCompanies = null
+  if (isSub) {
+    allowedCompanies = subCompanies
+  } else if (!isSuperAdmin && loggedInUser.companyId) {
+    allowedCompanies = loggedInUser.companyId
+  }
 
-  const storeFilter = isSub
-    ? { companyId: subCompanies }
-    : !isSuperAdmin && loggedInUser.companyId
-      ? { companyId: loggedInUser.companyId }
-      : {}
+  const storeFilter = allowedCompanies ? { companyId: allowedCompanies } : {}
 
   const allStores = await StoreModel.find(storeFilter, 'storeName')
   const storeMap = new Map(
     allStores.map((s) => [s.storeName.toLowerCase(), s._id])
   )
 
-  const companyFilter = isSub
-    ? { _id: subCompanies }
-    : !isSuperAdmin && loggedInUser.companyId
-      ? { _id: loggedInUser.companyId }
-      : {}
+  const companyFilter = allowedCompanies ? { _id: allowedCompanies } : {}
   const allCompanies = await companyModel.find(companyFilter, 'companyCode _id')
   const companyMap = new Map(
     allCompanies

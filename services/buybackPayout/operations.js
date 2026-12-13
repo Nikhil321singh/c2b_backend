@@ -1,5 +1,4 @@
 import crypto from 'crypto'
-import mongoose from 'mongoose'
 import BuybackPayout, { PAYOUT_STATUS } from '../../models/buybackPayoutModel.js'
 import leads from '../../models/leadsModel.js'
 import storeModel from '../../models/storeModel.js'
@@ -74,6 +73,8 @@ import { canAccessCompany, companyFilterValue } from '../../utils/companyAccess.
 import { applyCompanyTab, focusCompanyInfo } from '../../utils/companyTab.js'
 
 const PAYOUT_NOT_FOUND_MESSAGE = 'Payout not found'
+const APPROVAL_DECIDED_BY = 'approval.decidedBy'
+const USER_NAME_EMAIL = 'name email'
 
 const notifyPayoutDecision = async (payout, actorId, decision) => {
   try {
@@ -368,6 +369,37 @@ const applyDateRange = (filter, field, fromValue, toValue, label) => {
   }
 }
 
+// Company: Super Admin / Accounts User may pick any company. Other roles
+// are already fixed to their own company; picking another one shows nothing.
+const applyCompanyPick = (filter, actor, companyId) => {
+  if (!companyId) {
+    return
+  }
+  if (ALL_COMPANY_ROLES.has(actor.role)) {
+    filter.companyId = companyId
+  } else if (actor.role === ROLE_SUB_ADMIN) {
+    filter.companyId = canAccessCompany(actor, companyId) ? companyId : NO_MATCH
+  } else if (String(actor.companyId) !== companyId) {
+    filter.companyId = NO_MATCH
+  }
+}
+
+// Store: a Manager may only pick one of the assigned stores.
+const applyStorePick = (filter, actor, storeId) => {
+  if (!storeId) {
+    return
+  }
+  if (actor.role === ROLE_MANAGER) {
+    const allowedStores = [
+      actor.storeId,
+      ...(actor.assignedStores || []),
+    ].map(String)
+    filter.storeId = allowedStores.includes(storeId) ? storeId : NO_MATCH
+  } else {
+    filter.storeId = storeId
+  }
+}
+
 const buildPayoutListFilter = (actor, query, actorId) => {
   const filter = buildPayoutScope(actor, actorId)
 
@@ -376,32 +408,8 @@ const buildPayoutListFilter = (actor, query, actorId) => {
     filter.status = status
   }
 
-  // Company: Super Admin / Accounts User may pick any company. Other roles
-  // are already fixed to their own company; picking another one shows nothing.
-  const companyId = queryId(query.companyId)
-  if (companyId) {
-    if (ALL_COMPANY_ROLES.has(actor.role)) {
-      filter.companyId = companyId
-    } else if (actor.role === ROLE_SUB_ADMIN) {
-      filter.companyId = canAccessCompany(actor, companyId) ? companyId : NO_MATCH
-    } else if (String(actor.companyId) !== companyId) {
-      filter.companyId = NO_MATCH
-    }
-  }
-
-  // Store: a Manager may only pick one of the assigned stores.
-  const storeId = queryId(query.storeId)
-  if (storeId) {
-    if (actor.role === ROLE_MANAGER) {
-      const allowedStores = [
-        actor.storeId,
-        ...(actor.assignedStores || []),
-      ].map(String)
-      filter.storeId = allowedStores.includes(storeId) ? storeId : NO_MATCH
-    } else {
-      filter.storeId = storeId
-    }
-  }
+  applyCompanyPick(filter, actor, queryId(query.companyId))
+  applyStorePick(filter, actor, queryId(query.storeId))
 
   const approvalStatus = queryEnum(query.approvalStatus, APPROVAL_FILTER_VALUES)
   if (approvalStatus) {
@@ -420,7 +428,7 @@ const buildPayoutListFilter = (actor, query, actorId) => {
 
   const decidedBy = queryId(query.decidedBy)
   if (decidedBy) {
-    filter['approval.decidedBy'] = decidedBy
+    filter[APPROVAL_DECIDED_BY] = decidedBy
   }
 
   applyDateRange(filter, 'createdAt', query.createdFrom, query.createdTo, 'Created date')
@@ -659,7 +667,7 @@ export const approvePayout = async ({
     {
       $set: {
         'approval.status': decision.approved ? 'APPROVED' : 'REJECTED',
-        'approval.decidedBy': actorId,
+        [APPROVAL_DECIDED_BY]: actorId,
         'approval.decidedAt': decidedAt,
         'approval.remarks': decision.remarks,
         status: decision.approved
@@ -912,10 +920,10 @@ export const listPayoutsForUser = async ({ actorId, query = {} }) => {
     BuybackPayout.find(filter)
       .populate('leadId', 'uniqueCode modelId')
       .populate('storeId', 'storeName')
-      .populate('initiatedBy', 'name email')
-      .populate('paymentClaimedBy', 'name email')
-      .populate('approval.decidedBy', 'name email')
-      .populate('logistics.assignedBy', 'name email')
+      .populate('initiatedBy', USER_NAME_EMAIL)
+      .populate('paymentClaimedBy', USER_NAME_EMAIL)
+      .populate(APPROVAL_DECIDED_BY, USER_NAME_EMAIL)
+      .populate('logistics.assignedBy', USER_NAME_EMAIL)
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
@@ -942,14 +950,14 @@ export const getPayoutFilterOptions = async ({ actorId }) => {
     BuybackPayout.distinct('companyId', scope),
     BuybackPayout.distinct('storeId', scope),
     BuybackPayout.distinct('paymentClaimedBy', scope),
-    BuybackPayout.distinct('approval.decidedBy', scope),
+    BuybackPayout.distinct(APPROVAL_DECIDED_BY, scope),
   ])
   const present = (ids) => ids.filter(Boolean)
   const [companies, stores, payers, approvers] = await Promise.all([
     companyModel.find({ _id: { $in: present(companyIds) } }).select('name').lean(),
     storeModel.find({ _id: { $in: present(storeIds) } }).select('storeName companyId').lean(),
-    UsersModel.find({ _id: { $in: present(payerIds) } }).select('name email').lean(),
-    UsersModel.find({ _id: { $in: present(approverIds) } }).select('name email').lean(),
+    UsersModel.find({ _id: { $in: present(payerIds) } }).select(USER_NAME_EMAIL).lean(),
+    UsersModel.find({ _id: { $in: present(approverIds) } }).select(USER_NAME_EMAIL).lean(),
   ])
   const canFilterCompany = ALL_COMPANY_ROLES.has(actor.role) || actor.role === ROLE_SUB_ADMIN
   return {

@@ -93,12 +93,12 @@ const updateStore = async (req, res) => {
   try {
     const body = req.body || {}
     if (!hasOwn(body, 'payoutLimit')) {
-      const data = await updateStorePayoutConfig({
+      const configOnly = await updateStorePayoutConfig({
         actorId: req.userId,
         storeId: req.params.storeId,
         settings: body.payoutSettings || body.settings || body,
       })
-      return res.status(200).json({ success: true, data })
+      return res.status(200).json({ success: true, data: configOnly })
     }
 
     const { view, changed } = await setStoreLimit({
