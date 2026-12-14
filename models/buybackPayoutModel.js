@@ -201,8 +201,11 @@ const buybackPayoutSchema = new Schema(
     limitReservation: {
       limitId: { type: Schema.Types.ObjectId, ref: 'storepayoutlimits' },
       amount: Number,
-      // RESERVED: put aside; USED: paid; RELEASED: given back to the limit.
-      state: { type: String, enum: ['RESERVED', 'USED', 'RELEASED'] },
+      // PENDING: linked to the limit, nothing taken yet (taken when the
+      // payment succeeds); USED: paid and taken from the limit.
+      // Older payouts only: RESERVED (put aside at Sell Now) and RELEASED
+      // (given back to the limit).
+      state: { type: String, enum: ['PENDING', 'RESERVED', 'USED', 'RELEASED'] },
       at: Date,
     },
   },

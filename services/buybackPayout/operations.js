@@ -58,11 +58,9 @@ import {
 import { expireAwaitingPayoutIfNeeded } from './customer.js'
 import {
   assertLimitStillValid,
-  reReserveForRetry,
-  recordSaleReservation,
-  reservationFields,
-  reserveForSale,
-  undoReservation,
+  checkLimitForRetry,
+  checkLimitForSale,
+  limitLinkFields,
 } from '../payoutLimit/core.js'
 import { loadActor, assertPayoutAccess } from './access.js'
 import {
@@ -585,41 +583,35 @@ export const createPayoutForPurchase = async ({
     throw new PayoutBusinessError('HSBC payout is not enabled for store')
   }
 
-  // Store HSBC payout limit (when turned on): put the amount aside now, or
-  // stop the sale with a clear message. No limit: nothing happens here.
-  const reservation = await reserveForSale({ storeId: lead.storeId, amount })
+  // Store HSBC payout limit (when turned on): stop the sale with a clear
+  // message if the limit is expired or too low. Nothing is taken from the
+  // limit here; the amount is taken when the payment succeeds.
+  const limitCheck = await checkLimitForSale({ storeId: lead.storeId, amount })
 
   const token = crypto.randomBytes(TOKEN_BYTES).toString('base64url')
   const approvalRequired = requiresApproval(settings, amount)
   const expiresAt = new Date(
     Date.now() + settings.customerLinkExpiryMinutes * 60 * 1000,
   )
-  let payout
-  try {
-    payout = await createPayoutRecord({
-      leadId: lead._id,
-      companyId: lead.companyId || lead.userId?.companyId,
-      storeId: lead.storeId,
-      initiatedBy,
-      amount,
-      provider: settings.mode,
-      statusMessage: ['HSBC_IMPS', 'HSBC_NEFT'].includes(settings.mode)
-        ? 'Waiting for the customer to provide bank account details.'
-        : 'Waiting for the customer to provide a UPI ID.',
-      customerLinkTokenHash: tokenHash(token),
-      customerLinkExpiresAt: expiresAt,
-      approval: {
-        required: approvalRequired,
-        threshold: settings.approvalThreshold,
-        status: approvalRequired ? 'PENDING' : 'NOT_REQUIRED',
-      },
-      ...reservationFields(reservation),
-    })
-  } catch (error) {
-    await undoReservation(reservation)
-    throw error
-  }
-  await recordSaleReservation(reservation, payout, initiatedBy)
+  const payout = await createPayoutRecord({
+    leadId: lead._id,
+    companyId: lead.companyId || lead.userId?.companyId,
+    storeId: lead.storeId,
+    initiatedBy,
+    amount,
+    provider: settings.mode,
+    statusMessage: ['HSBC_IMPS', 'HSBC_NEFT'].includes(settings.mode)
+      ? 'Waiting for the customer to provide bank account details.'
+      : 'Waiting for the customer to provide a UPI ID.',
+    customerLinkTokenHash: tokenHash(token),
+    customerLinkExpiresAt: expiresAt,
+    approval: {
+      required: approvalRequired,
+      threshold: settings.approvalThreshold,
+      status: approvalRequired ? 'PENDING' : 'NOT_REQUIRED',
+    },
+    ...limitLinkFields(limitCheck),
+  })
   const notification = {
     delivered: false,
     pendingUserAction: true,
@@ -718,8 +710,9 @@ export const resendPayoutLink = async ({ payoutId, actorId }) => {
   await assertPayoutAccess(payout, actorId, { payer: true })
   await expireAwaitingPayoutIfNeeded(payout)
   assertCanResendPayout(payout)
-  // Store HSBC payout limit: a failed / expired payout takes its amount again.
-  await reReserveForRetry(payout, actorId)
+  // Store HSBC payout limit: a failed / expired payout is checked again
+  // (nothing is taken until the payment succeeds).
+  await checkLimitForRetry(payout)
 
   const settings = await getStorePayoutSettings(payout.storeId)
   const token = crypto.randomBytes(TOKEN_BYTES).toString('base64url')
@@ -809,7 +802,8 @@ export const makePayout = async ({ payoutId, actorId }) => {
   ) {
     throw new PayoutBusinessError('Payout is not ready for payment', 409)
   }
-  // Store HSBC payout limit: must not have expired since Sell Now.
+  // Store HSBC payout limit: must not have expired since Sell Now, and must
+  // still have room for this payment.
   await assertLimitStillValid(payout)
 
   const allowedStatus = payout.status

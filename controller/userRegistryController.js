@@ -313,7 +313,32 @@ const buildBaseUserPipeline = (loggedInUserId, includeUserId = false) => {
         as: 'companyData',
       },
     },
-    { $unwind: { path: '$companyData', preserveNullAndEmptyArrays: true } }
+    { $unwind: { path: '$companyData', preserveNullAndEmptyArrays: true } },
+    // Sub Admin: every assigned company (name and code only), so the listing
+    // can show all of them, not just the main companyId.
+    {
+      $lookup: {
+        from: 'companies',
+        localField: 'assignedCompanies',
+        foreignField: '_id',
+        as: 'assignedCompaniesData',
+      },
+    },
+    {
+      $addFields: {
+        assignedCompaniesData: {
+          $map: {
+            input: '$assignedCompaniesData',
+            as: 'company',
+            in: {
+              _id: '$$company._id',
+              name: '$$company.name',
+              companyCode: '$$company.companyCode',
+            },
+          },
+        },
+      },
+    }
   )
 
   return pipeline

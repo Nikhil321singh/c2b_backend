@@ -8,7 +8,8 @@ const BATCH = 200
 
 // A customer link that expired unopened would keep its amount put aside for
 // ever (links are otherwise marked expired only when someone opens them).
-// Only payouts that took part of a limit are touched.
+// Only older payouts that still hold a reservation (RESERVED) are touched;
+// new payouts take nothing from the limit until the payment succeeds.
 export const releaseExpiredLinkReservations = async (now = new Date()) => {
   const payouts = await BuybackPayout.find({
     status: PAYOUT_STATUS.AWAITING_VPA,
