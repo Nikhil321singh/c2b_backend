@@ -384,6 +384,9 @@ const findById = async (req, res) => {
   }
 }
 
+const escapeStoreSearch = (value) =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
 const findAll = async (req, res) => {
   try {
     const userId = req.userId
@@ -395,7 +398,9 @@ const findAll = async (req, res) => {
     }
 
     const query = {}
-    const search = req.query.search || ''
+    // Only a single string is a valid search (?search=a&search=b gives an array).
+    const search =
+      typeof req.query.search === 'string' ? req.query.search.trim() : ''
     // OPTIMIZATION: Reduce default limit from 9999 to 50 to prevent full collection scans
     const limit = parseInt(req.query.limit) || 50
     const page = parseInt(req.query.page) || 1
@@ -417,9 +422,17 @@ const findAll = async (req, res) => {
       query._id = { $in: user.assignedStores }
     }
 
-    // Search functionality
+    // Search: store name, email, unique ID or region; case-insensitive, partial
+    // match. The text is escaped so characters such as "+", "(" or "." are
+    // matched literally instead of being read as a regular expression.
     if (search) {
-      query.storeName = { $regex: search, $options: 'i' }
+      const pattern = { $regex: escapeStoreSearch(search), $options: 'i' }
+      query.$or = [
+        { storeName: pattern },
+        { email: pattern },
+        { uniqueId: pattern },
+        { region: pattern },
+      ]
     }
 
     // Company name filter
