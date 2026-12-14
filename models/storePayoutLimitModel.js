@@ -10,8 +10,10 @@ const { Schema } = mongoose
 //
 //   available = limitAmount - usedAmount - reservedAmount
 //
-// reservedAmount: payouts started at Sell Now and not finished yet.
-// usedAmount: payouts HSBC confirmed as paid.
+// usedAmount: payouts HSBC confirmed as paid. A payout's amount is added
+//   here only when its payment succeeds, never at Sell Now.
+// reservedAmount: only payouts started before that rule, put aside at Sell
+//   Now and not finished yet; it drops to 0 as they finish.
 // validUntil: last moment the limit can be used; null = never expires. When it
 // passes the balance is kept, and works again once a new date is set.
 const storePayoutLimitSchema = new Schema(

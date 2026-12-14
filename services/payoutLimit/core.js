@@ -1,10 +1,15 @@
-// The store HSBC payout limit inside the payout flow:
-//   Sell Now            -> reserveForSale (blocks the sale if not enough)
-//   payment succeeded   -> settleForStatus: USE
+// The store HSBC payout limit inside the payout flow. The amount is taken
+// from the limit only when the payment succeeds, never earlier:
+//   Sell Now            -> checkLimitForSale (blocks the sale if not enough;
+//                          nothing is taken)
+//   link sent again     -> checkLimitForRetry (same check; nothing is taken)
+//   Make Payment        -> assertLimitStillValid (not expired, still enough)
+//   payment succeeded   -> settleForStatus: USE (the amount is taken now)
 //   failed / expired /
-//   rejected            -> settleForStatus: RELEASE (amount back to the limit)
-//   link sent again     -> reReserveForRetry
-//   Make Payment        -> assertLimitStillValid (not expired meanwhile)
+//   rejected / unknown  -> nothing to give back: nothing was taken
+// Payouts created before this rule may still hold a reservation
+// (state RESERVED); those finish the old way (USE on success, RELEASE on
+// failure), so the figures stay right.
 // A store without a limit turned on is never touched: every function returns
 // straight away, so the payout flow is exactly as before.
 import BuybackPayout, { PAYOUT_STATUS } from '../../models/buybackPayoutModel.js'
@@ -84,46 +89,24 @@ export const writeHistory = async (limit, entry) => {
   }
 }
 
-// Puts the amount aside in one atomic step, so two sales at the same moment
-// can never both use the last part of the limit. Throws a clear message when
-// the limit is expired or too low.
-const takeFromLimit = async (limit, amount, now = new Date()) => {
+// Whether the limit can still pay this amount: not expired, and what is used
+// (plus any amount still held by an older payout) leaves room for it. Reads
+// only; nothing is taken. Throws a clear message when it cannot.
+const assertLimitAllows = (limit, amount, now = new Date()) => {
   if (limit.validUntil && new Date(limit.validUntil) < now) {
     throw expiredError(limit)
   }
-  const updated = await StorePayoutLimit.findOneAndUpdate(
-    {
-      _id: limit._id,
-      enabled: true,
-      $and: [
-        { $or: [{ validUntil: null }, { validUntil: { $gte: now } }] },
-        {
-          $expr: {
-            $lte: [
-              { $add: ['$usedAmount', '$reservedAmount', amount] },
-              { $add: ['$limitAmount', MONEY_TOLERANCE] },
-            ],
-          },
-        },
-      ],
-    },
-    { $inc: { reservedAmount: amount } },
-    { new: true },
-  ).lean()
-  if (updated) {
-    return updated
+  const committed = Number(limit.usedAmount || 0) + Number(limit.reservedAmount || 0)
+  if (committed + amount > Number(limit.limitAmount || 0) + MONEY_TOLERANCE) {
+    alertBlockedSale(limit._id, amount)
+    throw tooLowError(limit, amount)
   }
-  // Explain with the latest figures.
-  const fresh = (await StorePayoutLimit.findById(limit._id).lean()) || limit
-  if (fresh.validUntil && new Date(fresh.validUntil) < now) {
-    throw expiredError(fresh)
-  }
-  alertBlockedSale(fresh._id, amount)
-  throw tooLowError(fresh, amount)
 }
 
-// Sell Now. Returns null when the store has no limit turned on.
-export const reserveForSale = async ({ storeId, amount }) => {
+// Sell Now: blocks the sale when the limit is expired or too low. Nothing is
+// taken from the limit here; that happens when the payment succeeds. Returns
+// null when the store has no limit turned on.
+export const checkLimitForSale = async ({ storeId, amount }) => {
   if (!storeId) {
     return null
   }
@@ -132,51 +115,23 @@ export const reserveForSale = async ({ storeId, amount }) => {
     return null
   }
   const value = roundMoney(amount)
-  const updated = await takeFromLimit(limit, value)
-  return { limitId: updated._id, amount: value, limit: updated }
+  assertLimitAllows(limit, value)
+  return { limitId: limit._id, amount: value }
 }
 
-// The payout could not be created after the amount was put aside.
-export const undoReservation = async (reservation) => {
-  if (!reservation) {
-    return
-  }
-  try {
-    await StorePayoutLimit.updateOne(
-      { _id: reservation.limitId },
-      { $inc: { reservedAmount: -reservation.amount } },
-    )
-  } catch (error) {
-    safeLog.error('Payout limit undo failed', { message: error?.message })
-  }
-}
-
-export const reservationFields = (reservation) =>
-  reservation
+// Links the payout to the limit. PENDING: nothing taken yet; the amount is
+// taken when the payment succeeds.
+export const limitLinkFields = (check) =>
+  check
     ? {
         limitReservation: {
-          limitId: reservation.limitId,
-          amount: reservation.amount,
-          state: 'RESERVED',
+          limitId: check.limitId,
+          amount: check.amount,
+          state: 'PENDING',
           at: new Date(),
         },
       }
     : {}
-
-export const recordSaleReservation = async (reservation, payout, actorId) => {
-  if (!reservation) {
-    return
-  }
-  await writeHistory(reservation.limit, {
-    type: HISTORY_TYPES.RESERVE,
-    amount: reservation.amount,
-    payoutId: payout._id,
-    leadId: payout.leadId,
-    actorId,
-    note: 'Sell Now: amount put aside for this payout',
-  })
-  alertUsageIfNeeded(reservation.limitId)
-}
 
 // Moves the payout's reservation from one state to another exactly once,
 // whichever path (button, status check, webhook, job) gets there first.
@@ -189,13 +144,17 @@ const switchState = (payoutId, fromStates, toState) =>
     .select('limitReservation leadId')
     .lean()
 
+// Payment succeeded: the amount is taken from the limit now, exactly once.
+// PENDING (normal case) and RELEASED (paid after an older reservation was
+// given back) add it to used; an older RESERVED payout moves it from
+// reserved to used. The money has already gone out, so this never blocks;
+// if it takes the limit past its amount, the page shows the overrun.
 const useReservation = async (payout) => {
-  const before = await switchState(payout._id, ['RESERVED', 'RELEASED'], 'USED')
+  const before = await switchState(payout._id, ['PENDING', 'RESERVED', 'RELEASED'], 'USED')
   if (!before) {
     return
   }
   const { limitId, amount, state } = before.limitReservation
-  // Paid after it had been given back (late success): count it as used.
   const inc = state === 'RESERVED' ? { reservedAmount: -amount, usedAmount: amount } : { usedAmount: amount }
   const limit = await StorePayoutLimit.findByIdAndUpdate(limitId, { $inc: inc }, { new: true }).lean()
   if (limit) {
@@ -216,6 +175,8 @@ const RELEASE_NOTES = {
   [PAYOUT_STATUS.REJECTED]: 'Payout rejected: amount back to the limit',
 }
 
+// Only an older payout that still holds a reservation has anything to give
+// back; a PENDING payout took nothing, so it is left as it is.
 const releaseReservation = async (payout) => {
   const before = await switchState(payout._id, ['RESERVED'], 'RELEASED')
   if (!before) {
@@ -257,65 +218,64 @@ export const settleForStatus = async (payout) => {
   }
 }
 
-// A failed or expired payout gets a new link: take its amount from the limit
-// again (blocked with a clear message if the limit no longer allows it).
-export const reReserveForRetry = async (payout, actorId) => {
-  const reservation = payout?.limitReservation
-  if (!reservation?.limitId) {
+// A failed or expired payout gets a new link: check the limit still allows
+// it (blocked with a clear message if not). Nothing is taken. An older payout
+// whose reservation was given back (RELEASED) moves to the new rule (PENDING).
+export const checkLimitForRetry = async (payout) => {
+  const link = payout?.limitReservation
+  if (!link?.limitId || !['PENDING', 'RELEASED'].includes(link.state)) {
     return
   }
-  // The state is read from the database, not the loaded copy: expiring the
-  // link just before may have given the amount back already.
-  const flipped = await switchState(payout._id, ['RELEASED'], 'RESERVED')
-  if (!flipped) {
-    return
+  const limit = await StorePayoutLimit.findById(link.limitId).lean()
+  if (limit?.enabled) {
+    assertLimitAllows(limit, Number(link.amount || 0))
   }
-  try {
-    const limit = await StorePayoutLimit.findById(reservation.limitId).lean()
-    let updated = null
-    if (limit?.enabled) {
-      updated = await takeFromLimit(limit, reservation.amount)
-    } else if (limit) {
-      // Limit turned off since: keep the figures right, no check.
-      updated = await StorePayoutLimit.findByIdAndUpdate(
-        limit._id,
-        { $inc: { reservedAmount: reservation.amount } },
-        { new: true },
-      ).lean()
-    }
-    payout.limitReservation.state = 'RESERVED'
-    if (updated) {
-      await writeHistory(updated, {
-        type: HISTORY_TYPES.RESERVE,
-        amount: reservation.amount,
-        payoutId: payout._id,
-        leadId: payout.leadId,
-        actorId,
-        note: 'Payment link sent again: amount put aside again',
-      })
-      alertUsageIfNeeded(updated._id)
-    }
-  } catch (error) {
-    await BuybackPayout.updateOne(
-      { _id: payout._id, 'limitReservation.state': 'RESERVED' },
-      { $set: { 'limitReservation.state': 'RELEASED' } },
-    )
-    throw error
+  if (link.state === 'RELEASED') {
+    await switchState(payout._id, ['RELEASED'], 'PENDING')
+    payout.limitReservation.state = 'PENDING'
   }
 }
 
-// Make Payment: the limit must not have expired since Sell Now.
+// Make Payment: the limit must not have expired since Sell Now, and must
+// still have room for this payment (other payments may have used it since).
+// An older RESERVED payout already holds its amount, so only the date is
+// checked for it.
 export const assertLimitStillValid = async (payout, now = new Date()) => {
-  const reservation = payout?.limitReservation
-  if (!reservation?.limitId || reservation.state !== 'RESERVED') {
+  const link = payout?.limitReservation
+  if (!link?.limitId || !['PENDING', 'RESERVED'].includes(link.state)) {
     return
   }
-  const limit = await StorePayoutLimit.findById(reservation.limitId).lean()
-  if (limit?.enabled && limit.validUntil && new Date(limit.validUntil) < now) {
+  const limit = await StorePayoutLimit.findById(link.limitId).lean()
+  if (!limit?.enabled) {
+    return
+  }
+  if (limit.validUntil && new Date(limit.validUntil) < now) {
     throw new PayoutBusinessError(
       `Payment on hold: the store's payout limit expired on ${formatDate(limit.validUntil)}. ` +
-        'Ask Super Admin to set a new date, then try again. The amount stays put aside for this customer.',
+        'Ask Super Admin to set a new date, then try again.',
       409,
     )
+  }
+  if (link.state !== 'PENDING') {
+    return
+  }
+  const amount = Number(link.amount || 0)
+  const { availableAmount } = balanceOf(limit, now)
+  const committed = Number(limit.usedAmount || 0) + Number(limit.reservedAmount || 0)
+  if (committed + amount > Number(limit.limitAmount || 0) + MONEY_TOLERANCE) {
+    const error = new PayoutBusinessError(
+      `Payment on hold: the store's payout limit has only ${formatInr(availableAmount)} left, ` +
+        `but this payment needs ${formatInr(amount)}. ${HOW_TO_GET_MORE}`,
+      409,
+    )
+    error.errorCode = LIMIT_ERROR_CODES.TOO_LOW
+    error.payoutLimit = {
+      storeId: String(limit.storeId),
+      neededAmount: roundMoney(amount),
+      availableAmount,
+      limitAmount: Number(limit.limitAmount || 0),
+      shortfallAmount: roundMoney(Math.max(amount - availableAmount, 0)),
+    }
+    throw error
   }
 }
