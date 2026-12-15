@@ -420,6 +420,12 @@ const findAll = async (req, res) => {
         return res.status(200).json({ result: [], totalRecords: 0 })
       }
       query._id = { $in: user.assignedStores }
+    } else if (user.role === ROLES.STORE_ADMIN) {
+      // Store Admins see only their own store
+      if (!user.storeId) {
+        return res.status(200).json({ result: [], totalRecords: 0 })
+      }
+      query._id = user.storeId
     }
 
     // Search: store name, email, unique ID or region; case-insensitive, partial
