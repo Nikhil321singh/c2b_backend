@@ -24,7 +24,9 @@ import {
   roundMoney,
   seesOnlyOwnRequests,
   storeScopeFilter,
+  userStoreIds,
 } from './common.js'
+import { getPayoutModeForStore } from '../buybackPayout/settings.js'
 import { writeHistory } from './core.js'
 import { currentAlertLevel } from './alerts.js'
 
@@ -188,6 +190,18 @@ const STATUS_FILTERS = {
   off: () => ({ enabled: false }),
 }
 
+// The Sale User's stores where customer payout is off (for the store or its
+// company, the same rule Sell Now uses), whether or not a limit was saved.
+const payoutOffStoresOf = async (actor) => {
+  const stores = await storeModel
+    .find({ _id: { $in: userStoreIds(actor) } })
+    .select('storeName')
+    .lean()
+  const modes = await Promise.all(stores.map((store) => getPayoutModeForStore(store._id)))
+  return stores
+    .filter((_, index) => modes[index].mode === 'MANUAL')
+    .map((store) => ({ storeId: store._id, storeName: store.storeName || '' }))
+}
 
 export const listStoreLimits = async ({ actorId, query = {} }) => {
   const actor = await loadActor(actorId)
@@ -243,7 +257,9 @@ export const listStoreLimits = async ({ actorId, query = {} }) => {
       return store ? limitView(store, row, actor, open, names[String(store.companyId)] || '') : null
     })
     .filter(Boolean)
-  return { items, total, page, limit, companies }
+  // Only the Sale User page shows this, so other roles skip the lookups.
+  const payoutOffStores = seesOnlyOwnRequests(actor) ? await payoutOffStoresOf(actor) : []
+  return { items, total, page, limit, companies, payoutOffStores }
 }
 
 const asBoolean = (value, fallback) => {
