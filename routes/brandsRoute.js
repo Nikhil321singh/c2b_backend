@@ -25,6 +25,15 @@ const upload = multer({
   limits: IMAGE_UPLOAD_LIMITS,
 });
 
+const updateModelHandlers = () => [
+  ...superAdmin,
+  validateParams(idParamSchema),
+  upload.fields(photoFields),
+  validateImages({ max: 4 }),
+  validateModelBody(),
+  brandsController.updateModel,
+]
+
 const photoFields = [
   { name: "front" },
   { name: "back" },
@@ -57,15 +66,9 @@ brandsRoute
     validateModelBody(),
     brandsController.createModel,
   )
-  .put(
-    "/model/:id",
-    ...superAdmin,
-    validateParams(idParamSchema),
-    upload.fields(photoFields),
-    validateImages({ max: 4 }),
-    validateModelBody(),
-    brandsController.updateModel,
-  )
+  .put("/model/:id", ...updateModelHandlers())
+  // API Gateway lets the browser use GET and POST only, so the app calls this.
+  .post("/model/:id", ...updateModelHandlers())
   .get(
     "/admin/models",
     ...superAdmin,
