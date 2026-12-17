@@ -1,6 +1,13 @@
 import axios from 'axios'
 import jwt from 'jsonwebtoken'
 import { XMLParser } from 'fast-xml-parser'
+import AadhaarVerification from '../models/AadhaarVerification.js'
+import leads from '../models/leadsModel.js'
+import { findAccessibleLeadId } from '../utils/aadhaarLead.js'
+import { encryptPII } from '../utils/kmsEncryption.js'
+import { safeLog } from '../utils/piiMasking.js'
+
+const DOWNLOAD_XML_ERROR = 'Failed to download Aadhaar XML document'
 
 // Decodes the base64 Aadhaar XML returned by download_xml into a parsed object.
 // Returns { xml, rawXml } where `xml` is the parsed structure and `rawXml` is the
@@ -131,8 +138,20 @@ const makeSprintRequest = async (endpoint, fields) => {
 const handleSuccess = (res, data) =>
   res.status(200).json({ success: true, data })
 
+// Provider/wrapper failures must never reach the client as 401/403/429:
+// the frontend axios interceptor logs the user out on 401 and spams a toast
+// for 403/429, neither of which is anything the end user did. Everything
+// that isn't a real client error becomes 502 (bad gateway to the provider).
+const toClientStatus = (statusCode) => {
+  const status = Number(statusCode)
+  if (status === 401 || status === 403 || status === 429) {
+    return 502
+  }
+  return status
+}
+
 const handleFailure = (res, statusCode, message, data) =>
-  res.status(statusCode).json({ success: false, message, data })
+  res.status(toClientStatus(statusCode)).json({ success: false, message, data })
 
 const handleCatchError = (error, res, fallbackMessage) => {
   const status = error.response?.status || 500
@@ -140,7 +159,7 @@ const handleCatchError = (error, res, fallbackMessage) => {
   const message = responseData.message || error.message || fallbackMessage
 
   if (status === 401 || message.toLowerCase().includes('jwt')) {
-    return res.status(401).json({
+    return res.status(502).json({
       success: false,
       message: 'Authentication failed: Invalid or expired JWT token',
       error: responseData,
@@ -148,14 +167,14 @@ const handleCatchError = (error, res, fallbackMessage) => {
   }
 
   if (message.toLowerCase().includes('authorisedkey')) {
-    return res.status(401).json({
+    return res.status(502).json({
       success: false,
       message: 'Authentication failed: Invalid Authorisedkey',
       error: responseData,
     })
   }
 
-  return res.status(status).json({
+  return res.status(toClientStatus(status)).json({
     success: false,
     message,
     error: responseData,
@@ -190,8 +209,11 @@ const handleHtmlBodyResponse = (res, httpStatus, body) => {
   })
 }
 
-// HTTP 502 + providerStatus: 201 => refid not usable / awaiting consent,
+// providerStatus: 201 => refid not usable / awaiting consent,
 // 422 => provider rejected request, 5xx => provider-side failure.
+// Note the client status must be outside the 2xx range: answering a failure
+// with HTTP 201 makes axios resolve it as a success and the caller silently
+// continues with no data.
 const buildWrapperFailure = (body, httpStatus, successMessage) => {
   const { providerStatus, providerMessage } = body
   let message = providerMessage || successMessage
@@ -199,7 +221,7 @@ const buildWrapperFailure = (body, httpStatus, successMessage) => {
 
   if (providerStatus === 201) {
     message = message || 'DigiLocker session not found. Please start a new verification.'
-    statusCode = 201
+    statusCode = 400
   } else if (providerStatus === 422) {
     message = message || 'DigiLocker provider rejected the request.'
     statusCode = 422
@@ -301,9 +323,70 @@ export const getAadhaarIssuedFiles = async (req, res) => {
   }
 }
 
+const mapDownloadedAadhaar = (body) => {
+  const data = body.data ?? body
+  // The wrapper returns the document as `base64Xml`.
+  const base64Xml = data.base64Xml || data.base64_xml || data.xml_data || data
+  const { xml } = decodeAadhaarXml(base64Xml)
+  const kyc = extractAadhaarKyc(xml)
+  return {
+    message: data.message,
+    name: kyc.name,
+    dob: kyc.dob,
+    gender: kyc.gender,
+    aadhaarNumber: kyc.aadhaarNumber,
+    address: kyc.address,
+    photo: kyc.photo,
+  }
+}
+
+// Server-side proof for the Sprint/DigiLocker path. Without this record the
+// only evidence that verification happened was a boolean held in the
+// browser, which upload-documents then had to take on trust.
+const recordSprintVerification = async ({ leadId, userId, refid, kyc }) => {
+  if (!kyc?.aadhaarNumber) {
+    return null
+  }
+
+  const maskedValue = `XXXX${String(kyc.aadhaarNumber).slice(-4)}`
+  let maskedAadhaar = maskedValue
+  try {
+    maskedAadhaar = await encryptPII(maskedValue)
+  } catch (error) {
+    safeLog.warn(`[AADHAAR] Could not encrypt Sprint masked Aadhaar: ${error.message}`)
+  }
+
+  const record = await AadhaarVerification.create({
+    leadId: leadId || null,
+    userId: userId || null,
+    provider: 'SPRINTVERIFY',
+    status: 'COMPLETED',
+    providerClientId: refid,
+    maskedAadhaar,
+    name: kyc.name || null,
+    dob: kyc.dob || null,
+    gender: kyc.gender || null,
+    address: kyc.address || {},
+    verifiedAt: new Date(),
+    attemptCount: 1,
+  })
+
+  if (leadId) {
+    await leads.findByIdAndUpdate(leadId, {
+      aadhaarVerificationId: record._id,
+      aadhaarVerifiedBy: 'SPRINTVERIFY',
+    })
+  }
+
+  safeLog.info(
+    `[AADHAAR] Recorded Sprint verification ${record._id} for lead ${leadId || 'n/a'}`,
+  )
+  return record
+}
+
 export const downloadAadhaarXml = async (req, res) => {
   try {
-    const { refid, uri } = req.body
+    const { refid, uri, leadId } = req.body
 
     const validationError = validateRequired({ refid, uri }, res)
     if (validationError) {
@@ -315,24 +398,45 @@ export const downloadAadhaarXml = async (req, res) => {
       uri,
     })
 
-    return handleApiResponse(response, res, 'Failed to download Aadhaar XML document', (body) => {
-      const data = body.data ?? body
-      // The wrapper returns the document as `base64Xml`.
-      const base64Xml = data.base64Xml || data.base64_xml || data.xml_data || data
-      const { xml } = decodeAadhaarXml(base64Xml)
-      const kyc = extractAadhaarKyc(xml)
-      return {
-        message: data.message,
-        name: kyc.name,
-        dob: kyc.dob,
-        gender: kyc.gender,
-        aadhaarNumber: kyc.aadhaarNumber,
-        address: kyc.address,
-        photo: kyc.photo,
-      }
-    })
+    const httpStatus = response.status ?? response.rawStatus
+    const body = response.data
+
+    if (response.isHtml || typeof body !== 'object' || body === null) {
+      return handleHtmlBodyResponse(res, httpStatus, body)
+    }
+
+    if (httpStatus !== 200) {
+      const { message, statusCode } = buildWrapperFailure(
+        body,
+        httpStatus,
+        DOWNLOAD_XML_ERROR,
+      )
+      return handleFailure(res, statusCode, message, body.data || body)
+    }
+
+    let mapped
+    try {
+      mapped = mapDownloadedAadhaar(body)
+    } catch (decodeError) {
+      return handleCatchError(decodeError, res, DOWNLOAD_XML_ERROR)
+    }
+
+    try {
+      await recordSprintVerification({
+        leadId: await findAccessibleLeadId(req, leadId),
+        userId: req.userId,
+        refid,
+        kyc: mapped,
+      })
+    } catch (auditError) {
+      safeLog.error(
+        `[AADHAAR] Failed to record Sprint verification: ${auditError.message}`,
+      )
+    }
+
+    return handleSuccess(res, mapped)
   } catch (error) {
-    return handleCatchError(error, res, 'Failed to download Aadhaar XML document')
+    return handleCatchError(error, res, DOWNLOAD_XML_ERROR)
   }
 }
 

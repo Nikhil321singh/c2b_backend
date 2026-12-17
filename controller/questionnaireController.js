@@ -1,6 +1,7 @@
 import questionnaire from '../models/questionnaireModel.js'
 import { safeLog } from '../utils/piiMasking.js'
 import leads from '../models/leadsModel.js'
+import AadhaarVerification from '../models/AadhaarVerification.js'
 import models from '../models/modelsModel.js'
 import documents from '../models/documents.model.js'
 import XLSX from 'xlsx'
@@ -868,6 +869,67 @@ const getSubmitedData = async (req, res) => {
   }
 }
 
+// Best-effort audit: when a manual Aadhaar entry + reason is submitted on
+// upload-documents, keep a record in AadhaarVerification (and link it to the
+// lead). Never fails the upload.
+const recordManualAadhaarVerification = async ({
+  leadId,
+  userId,
+  companyId,
+  storeId,
+  aadharNumberEncrypted,
+  reason,
+}) => {
+  const existing = await AadhaarVerification.findOne({
+    leadId,
+    provider: 'MANUAL',
+  }).lean()
+  if (existing) {
+    return existing
+  }
+
+  const record = await AadhaarVerification.create({
+    leadId,
+    userId,
+    companyId,
+    storeId,
+    provider: 'MANUAL',
+    status: 'MANUAL',
+    maskedAadhaar: aadharNumberEncrypted || null,
+    manualReason: reason,
+    verifiedAt: new Date(),
+    attemptCount: 1,
+  })
+
+  await leads.findByIdAndUpdate(leadId, {
+    aadhaarVerificationId: record._id,
+    aadhaarVerifiedBy: 'MANUAL',
+  })
+  return record
+}
+
+// Best-effort: persists the manual-audit record when a reason was supplied.
+// Swallows errors so the upload itself can never fail because of the audit.
+const maybeRecordManualAudit = async (req, lead, leadId) => {
+  if (!req.body.aadharVerificationReason) {
+    return
+  }
+  try {
+    await recordManualAadhaarVerification({
+      leadId,
+      userId: req.userId,
+      companyId: lead?.companyId || null,
+      storeId: lead?.storeId || null,
+      aadharNumberEncrypted: req.body.aadharNumber || null,
+      reason: req.body.aadharVerificationReason,
+    })
+  } catch (err) {
+    safeLog.error(
+      `[AADHAAR] Failed to record manual verification for lead ${leadId}: ${err.message}`,
+    )
+  }
+}
+
 const uploadDocuments = async (req, res) => {
   try {
     const { IMEI, leadId } = req.body
@@ -920,10 +982,13 @@ const uploadDocuments = async (req, res) => {
       leadId: leadId,
     }
     const data = await documents.create(obj)
-    const lead = await leads.findOne({ _id: leadId }).select('gradeId')
+    const lead = await leads
+      .findOne({ _id: leadId })
+      .select('gradeId companyId storeId')
     const toUpdate = await buildToUpdate(leadId, data._id, lead, req.body)
 
     await leads.findByIdAndUpdate({ _id: leadId }, toUpdate)
+    await maybeRecordManualAudit(req, lead, leadId)
     return res
       .status(200)
       .json({ data, message: 'Documents uploaded successfully.' })

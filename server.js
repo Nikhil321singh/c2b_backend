@@ -45,6 +45,7 @@ import paysprintAadhaarRoute from './routes/paysprintAadhaarRoute.js'
 import erasureRoute from './routes/erasureRoute.js'
 import scheduleErasureJob from './utils/scheduleErasureJob.js'
 import { startKeyRotationScheduler } from './utils/keyRotationScheduler.js'
+import { startSurepassAadhaarVerificationCron } from './utils/surepassAadhaarVerificationCron.js'
 import bonusSlabRoute from './routes/bonusSlabRoute.js'
 import buybackPayoutRoute from './routes/buybackPayoutRoute.js'
 import payoutConfigRoute from './routes/payoutConfigRoute.js'
@@ -52,6 +53,7 @@ import hsbcPaymentWebhookRoute from './routes/hsbcPaymentWebhookRoute.js'
 import { reconcileIncompletePayouts } from './services/buybackPayoutService.js'
 import ivsRoute from './routes/ivsRoute.js'
 import digilockerAadhaarRoute from './routes/digilockerAadhaarRoute.js'
+import aadhaarRoute from './routes/aadhaarRoute.js'
 import blueDartRoute from './routes/blueDartRoute.js'
 import logisticsRoute from './routes/logisticsRoute.js'
 import storePaymentRoute from './routes/storePaymentRoute.js'
@@ -263,6 +265,12 @@ scheduleCouponExpiryCheck()
 scheduleErasureJob()
 
 startKeyRotationScheduler()
+
+// Marks abandoned Aadhaar verifications as expired. Not run on Lambda, where
+// an expired session is marked when it is next used instead.
+if (process.env.ENVIRONMENT !== 'lambda') {
+  startSurepassAadhaarVerificationCron()
+}
 
 if (
   process.env.ENVIRONMENT !== 'lambda' &&
@@ -581,6 +589,7 @@ server.use('/api/erasure', erasureRoute)
 server.use('/api/imei', ivsRoute)
 server.use('/api/dynamic-pricing', bonusSlabRoute)
 server.use('/api/digilocker-aadhaar', digilockerAadhaarRoute)
+server.use('/api/aadhaar', aadhaarRoute)
 server.use('/api/bluedart', blueDartRoute)
 server.use('/api/logistics', logisticsRoute)
 server.use('/api/buyback-payouts', buybackPayoutRoute)

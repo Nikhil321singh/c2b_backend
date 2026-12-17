@@ -4,6 +4,7 @@ import userModel from '../models/UsersModel.js'
 import leadsModel from '../models/leadsModel.js'
 import devicesLotModel from '../models/devicesLotModel.js'
 import quoteLogModel from '../models/QuoteLogModel.js'
+import AadhaarVerification from '../models/AadhaarVerification.js'
 import { safeLog } from './piiMasking.js'
 import { auditLog } from '../middlewares/logSanitization.js'
 
@@ -37,6 +38,9 @@ async function performDataDeletion(userId) {
     // Delete quote logs
     const quoteResult = await quoteLogModel.deleteMany({ userId })
     summary.quoteLogs = quoteResult.deletedCount || 0
+
+    // Delete Aadhaar verification records
+    await AadhaarVerification.deleteMany({ userId })
 
     // Delete user account (last)
     const userResult = await userModel.deleteOne({ _id: userId })

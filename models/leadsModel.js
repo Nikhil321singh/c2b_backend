@@ -37,6 +37,17 @@ const leadsSchema = new Schema(
     aadharVerificationReason: {
       type: String,
     },
+    // Points to the AadhaarVerification document that proves this lead's
+    // Aadhaar was verified (or the manual fallback that was used).
+    aadhaarVerificationId: {
+      type: Schema.Types.ObjectId,
+      ref: 'aadhaarverifications',
+    },
+    // Which provider actually verified the Aadhaar for this lead.
+    aadhaarVerifiedBy: {
+      type: String,
+      enum: ['SPRINTVERIFY', 'SUREPASS', 'MANUAL'],
+    },
     brandId: {
       type: Schema.Types.ObjectId,
       required: true,
