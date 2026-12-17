@@ -6,6 +6,7 @@ import {
   isSubAdmin,
 } from '../utils/companyAccess.js'
 import leads from '../models/leadsModel.js'
+import modelsModel from '../models/modelsModel.js'
 import { CORE2 } from '../const.js'
 import condtionCodesWatch from '../models/conditionCodesWatchModel.js'
 import phoneCondition from '../models/phoneConditon.js'
@@ -16,6 +17,7 @@ import UsersModel from '../models/UsersModel.js'
 import { safeLog } from '../utils/piiMasking.js'
 import { auditLog } from '../middlewares/logSanitization.js'
 import { decryptPII } from '../utils/kmsEncryption.js'
+import transporter from '../utils/transporter.js'
 
 // ---- CONSTANTS ---- //
 const GRADE_MAP = {
@@ -38,6 +40,27 @@ const LITERALS = {
   COMPANY_ADMIN: 'Company Admin',
   EVENT_ORDER_CREATED: 'orderCreated',
   EVENT_QUOTE_CREATED: 'quoteCreated',
+}
+
+const DOWNLOAD_PROJECTION = {
+  createdAt: 1,
+  companyId: { name: 1 },
+  purchaseGrade: 1,
+  phoneNumber: 1,
+  name: 1,
+  modelId: { name: 1, type: 1 },
+  storage: 1,
+  ram: 1,
+  deviceReport: 1,
+  actualPrice: 1,
+  price: 1,
+  uniqueCode: 1,
+  status: 1,
+  reason: 1,
+  documentId: { IMEI: 1 },
+  userId: { email: 1 },
+  store: { storeName: 1, 'companyId.name': 1 },
+  QNA: 1,
 }
 
 // ---- HELPERS ---- //
@@ -100,6 +123,16 @@ const modelStorePipe = [
   ...createLookupStage('models', 'modelId', '_id', 'modelId'),
   ...createLookupStage('stores', 'storeId', '_id', 'store'),
   ...createLookupStage('condtioncodes', 'gradeId', '_id', 'gradeId'),
+]
+
+const downloadUserDocPipe = [
+  ...createLookupStage('users', 'userId', '_id', 'userId'),
+  ...createLookupStage('documents', 'documentId', '_id', 'documentId'),
+]
+
+const downloadModelStorePipe = [
+  ...createLookupStage('models', 'modelId', '_id', 'modelId'),
+  ...createLookupStage('stores', 'storeId', '_id', 'store'),
 ]
 
 const CALC_PRICE = { $add: ['$price', { $ifNull: ['$bonusPrice', 0] }, { $ifNull: ['$negotiatedAmount', 0] }, { $ifNull: ['$couponDiscount', 0] }] }
@@ -318,6 +351,7 @@ const buildAggregationPipeline = async (config) => {
     id,
     companyAdminCompanyId, // 👈 for Company Admin ONLY
     skipRidFilter, // 👈 NEW: skip rid filter for encrypted IMEI search
+    downloadOnly = false,
   } = config
 
   const matchQuery = { ...query }
@@ -329,42 +363,47 @@ const buildAggregationPipeline = async (config) => {
   const pipeline = [
     { $match: matchQuery },
 
-    ...userDocPipe,
-    ...modelStorePipe,
+    ...(downloadOnly ? downloadUserDocPipe : userDocPipe),
+    ...(downloadOnly ? downloadModelStorePipe : modelStorePipe),
 
-    // ---------------- LOT INFO ----------------
-    {
-      $lookup: {
-        from: 'deviceslots',
-        localField: '_id',
-        foreignField: 'deviceList',
-        as: 'lotInfo',
-      },
-    },
-    {
-      $unwind: {
-        path: '$lotInfo',
-        preserveNullAndEmptyArrays: true,
-      },
-    },
+    ...(!downloadOnly || grestRec
+      ? [
+          {
+            $lookup: {
+              from: 'deviceslots',
+              localField: '_id',
+              foreignField: 'deviceList',
+              as: 'lotInfo',
+            },
+          },
+          {
+            $unwind: {
+              path: '$lotInfo',
+              preserveNullAndEmptyArrays: true,
+            },
+          },
+        ]
+      : []),
 
-    // ---------------- CATEGORY ----------------
-    {
-      $lookup: {
-        from: 'categories',
-        localField: 'modelId.type',
-        foreignField: 'categoryCode',
-        as: 'categoryInfo',
-      },
-    },
-    {
-      $unwind: {
-        path: '$categoryInfo',
-        preserveNullAndEmptyArrays: true,
-      },
-    },
+    ...(!downloadOnly
+      ? [
+          {
+            $lookup: {
+              from: 'categories',
+              localField: 'modelId.type',
+              foreignField: 'categoryCode',
+              as: 'categoryInfo',
+            },
+          },
+          {
+            $unwind: {
+              path: '$categoryInfo',
+              preserveNullAndEmptyArrays: true,
+            },
+          },
+        ]
+      : []),
 
-    // ---------------- PRICE ----------------
     {
       $addFields: {
         actualPrice: { $ifNull: ['$actualPrice', '$price'] },
@@ -378,32 +417,37 @@ const buildAggregationPipeline = async (config) => {
       },
     },
 
-    // ---------------- GREST ----------------
-    {
-      $addFields: {
-        grestReceived: {
-          $cond: [
-            { $eq: ['$lotInfo.status', LITERALS.PICKUP_CONFIRMED] },
-            'yes',
-            'no',
-          ],
-        },
-        grestRecDate: {
-          $cond: [
-            { $eq: ['$lotInfo.status', LITERALS.PICKUP_CONFIRMED] },
-            '$lotInfo.updatedAt',
-            null,
-          ],
-        },
-      },
-    },
+    ...(!downloadOnly || grestRec
+      ? [
+          {
+            $addFields: {
+              grestReceived: {
+                $cond: [
+                  { $eq: ['$lotInfo.status', LITERALS.PICKUP_CONFIRMED] },
+                  'yes',
+                  'no',
+                ],
+              },
+              grestRecDate: {
+                $cond: [
+                  { $eq: ['$lotInfo.status', LITERALS.PICKUP_CONFIRMED] },
+                  '$lotInfo.updatedAt',
+                  null,
+                ],
+              },
+            },
+          },
+        ]
+      : []),
   ]
 
-  pipeline.push({
-    $addFields: {
-      grade: { $ifNull: ['$gradeId.grade', 'E'] },
-    },
-  })
+  if (!downloadOnly) {
+    pipeline.push({
+      $addFields: {
+        grade: { $ifNull: ['$gradeId.grade', 'E'] },
+      },
+    })
+  }
 
   if (companyAdminCompanyId) {
     // One company (string) or a Sub Admin's assigned companies (array).
@@ -454,12 +498,14 @@ const buildAggregationPipeline = async (config) => {
 
   // ---------------- SECURITY ----------------
   pipeline.push({
-    $project: {
-      'userId.password': 0,
-      'userId.tokenVersion': 0,
-      deviceIdentityHash: 0,
-      customerIdentityHash: 0,
-    },
+    $project: downloadOnly
+      ? DOWNLOAD_PROJECTION
+      : {
+          'userId.password': 0,
+          'userId.tokenVersion': 0,
+          deviceIdentityHash: 0,
+          customerIdentityHash: 0,
+        },
   })
 
   return pipeline
@@ -477,6 +523,7 @@ const processQueryAndScoping = (req, loggedInUser, isSuperAdmin) => {
     is_selled,
     id,
     companyId,
+    status,
   } = req.query
 
   let { store } = req.query
@@ -495,6 +542,14 @@ const processQueryAndScoping = (req, loggedInUser, isSuperAdmin) => {
 
   // Base query
   const query = buildQuery(id, null, userId, is_selled, startDate, endDate)
+
+  if (status === 'Cancelled') {
+    query.status = 'Cancelled'
+  } else if (status === 'notCancelled') {
+    query.status = { $ne: 'Cancelled' }
+  } else if (typeof status === 'string' && status) {
+    query.status = status
+  }
 
   // Company scoping
   const companyScopingResult = applyCompanyScoping(
@@ -529,6 +584,56 @@ const logLeadPIIAccess = (req, userRole, action, extra = {}) => {
 }
 
 const serialize = (data) => JSON.parse(JSON.stringify(data))
+
+const sendLeadWorkbookEmail = async (loggedInUser, fileBuffer, recordCount) => {
+  const appName = process.env.APP_NAME || 'Grest C2B'
+  const generatedAt = new Date().toLocaleString('en-IN')
+  const userName =
+    loggedInUser.name ||
+    [loggedInUser.firstName, loggedInUser.lastName]
+      .filter(Boolean)
+      .join(' ') ||
+    'User'
+  const fileName = `Leads_Completed_${new Date().toISOString().slice(0, 10)}.xlsx`
+
+  const info = await transporter.sendMail({
+    from: process.env.MAIL,
+    to: loggedInUser.email,
+    subject: `${appName} - Leads Completed Sheet`,
+    html: `
+      <div style="font-family:Arial,sans-serif;line-height:1.5;color:#222;">
+        <h2>Leads Completed Sheet</h2>
+        <p>Dear ${userName},</p>
+        <p>Your requested Leads Completed sheet has been generated successfully and is attached to this email.</p>
+        <p><strong>Records:</strong> ${recordCount}</p>
+        <p><strong>Generated On:</strong> ${generatedAt}</p>
+        <p>If you did not request this report, please contact our support team at ${process.env.SUPPORT_EMAIL || 'support'}.</p>
+        <p>In conclusion, this attachment contains the same Leads Completed data downloaded from your account and is intended only for your use.</p>
+        <p style="font-size:12px;color:#666;margin-top:12px;">
+          Note: Please do not reply to this email. Replies to this message are not monitored.
+        </p>
+        <br/>
+        <p>Best Regards,</p>
+        <p><strong>${appName}</strong></p>
+        <p><a href="${process.env.DOMAIN}">Visit Our Website</a></p>
+      </div>
+    `,
+    attachments: [
+      {
+        filename: fileName,
+        content: fileBuffer,
+        contentType:
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      },
+    ],
+  })
+
+  safeLog.info('Lead download email sent:', {
+    messageId: info.messageId,
+    recordCount,
+  })
+  return info
+}
 
 const handleSingleLead = async (
   res,
@@ -683,8 +788,96 @@ const handleLeadPagination = async (
   })
 }
 
+const handleLeadDownload = async (
+  res,
+  req,
+  aggregationPipeline,
+  page,
+  limit,
+  loggedInUser,
+  filters,
+) => {
+  const { rid } = filters
+  const FETCH_SUCCESS_MSG = 'Leads fetched successfully.'
+  const shouldFilterIMEI = rid?.trim() && /^\d+$/.test(rid.trim())
+
+  if (shouldFilterIMEI) {
+    const matchedLeadIds = await findLeadIdsByIMEI(rid.trim())
+
+    if (matchedLeadIds.length === 0) {
+      return res.status(200).json({
+        data: [],
+        totalCounts: 0,
+        message: FETCH_SUCCESS_MSG,
+      })
+    }
+
+    aggregationPipeline.push(
+      { $match: { _id: matchedLeadIds[0] } },
+      { $sort: { createdAt: -1 } },
+    )
+  } else {
+    aggregationPipeline.push(
+      { $sort: { createdAt: -1, _id: -1 } },
+      { $skip: page * limit },
+      { $limit: limit },
+    )
+  }
+
+  const data = await leads.aggregate(aggregationPipeline, {
+    allowDiskUse: true,
+  })
+
+  if (data.length > 0) {
+    logLeadPIIAccess(req, loggedInUser.role, 'VIEW_LEAD_LIST', {
+      resourceType: 'leads',
+      recordCount: data.length,
+      filters,
+      piiFields: ['aadharNumber', 'phoneNumber', 'emailId', 'name', 'IMEI'],
+    })
+  }
+
+  return res.status(200).json({
+    data: serialize(data),
+    totalCounts: data.length,
+    message: FETCH_SUCCESS_MSG,
+  })
+}
+
+const sendLeadReportEmail = async (req, res) => {
+  try {
+    const loggedInUser = req.user
+
+    if (!loggedInUser?.email) {
+      return handleForbidden(res)
+    }
+
+    if (!req.file?.buffer) {
+      return res.status(400).json({ message: 'No report file provided.' })
+    }
+
+    const recordCount = Number(req.body?.recordCount) || 0
+    logLeadPIIAccess(req, loggedInUser.role, 'VIEW_LEAD_LIST', {
+      resourceType: 'leads',
+      recordCount,
+      piiFields: ['aadharNumber', 'phoneNumber', 'emailId', 'name', 'IMEI'],
+    })
+    await sendLeadWorkbookEmail(loggedInUser, req.file.buffer, recordCount)
+    return res.status(200).json({
+      sent: true,
+      recordCount,
+      message: 'Lead report email sent.',
+    })
+  } catch (error) {
+    safeLog.error('Failed to send lead download email:', {
+      error: error.message,
+    })
+    return res.status(500).json({ message: error.message })
+  }
+}
+
 // ---- CORE CONTROLLERS ---- //
-const findAll = async (req, res) => {
+const findLeads = async (req, res, resultHandler, isDownload = false) => {
   try {
     const loggedInUser = await getLoggedInUser(req.userId)
 
@@ -740,20 +933,30 @@ const findAll = async (req, res) => {
       id,
       companyAdminCompanyId,
       skipRidFilter,
+      downloadOnly: isDownload,
     })
+
+    if (isDownload && !id && deviceType) {
+      const models = await modelsModel
+        .find({ type: deviceType }, { _id: 1 })
+        .lean()
+      aggregationPipeline.splice(1, 0, {
+        $match: { modelId: { $in: models.map((model) => model._id) } },
+      })
+    }
 
     if (id) {
       return handleSingleLead(res, req, aggregationPipeline, id, loggedInUser)
     }
 
-    return handleLeadPagination(
+    return resultHandler(
       res,
       req,
       aggregationPipeline,
       page,
       limit,
       loggedInUser,
-      { rid, customerPhone, deviceType, grestRec, store }, // Pass original rid for post-filtering
+      { rid, customerPhone, deviceType, grestRec, store },
     )
   } catch (error) {
     safeLog.error('Error in findAll:', error)
@@ -761,9 +964,26 @@ const findAll = async (req, res) => {
   }
 }
 
+const findAll = async (req, res) => findLeads(req, res, handleLeadPagination)
+
+const findAllDownload = async (req, res) =>
+  findLeads(req, res, handleLeadDownload, true)
+
 const findAllSelled = async (req, res) => {
   req.query.is_selled = true
+  if (!req.query.status && !req.query.id) {
+    req.query.status = 'notCancelled'
+  }
   return findAll(req, res)
+}
+
+const findAllSelledDownload = async (req, res) => {
+  req.query.is_selled = true
+  // Same default as the Leads Completed list.
+  if (!req.query.status) {
+    req.query.status = 'notCancelled'
+  }
+  return findAllDownload(req, res)
 }
 
 const findLeadById = async (req, res) => findAll(req, res)
@@ -972,7 +1192,17 @@ async function lifecycleReport(req, res, eventType, dataKey) {
         },
       },
     ]
-    const aggregationPipeline = [...orderPipe, { $sort: { createdAt: -1 } }]
+    // Cancelled leads are sold leads, so the default "not sold" filter from
+    // orderPipe must be lifted for the Cancelled tab.
+    const requestedStatus = (req.query.status || '').trim()
+    const basePipe =
+      eventType === LITERALS.EVENT_ORDER_CREATED &&
+      requestedStatus === 'Cancelled'
+        ? orderPipe.filter(
+            (stage) => !(stage.$match && stage.$match['lead.is_selled'] === false),
+          )
+        : orderPipe
+    const aggregationPipeline = [...basePipe, { $sort: { createdAt: -1 } }]
 
     // Apply role-based store filtering
     applyStoreAndCompanyScopingToLifecycle(
@@ -982,6 +1212,17 @@ async function lifecycleReport(req, res, eventType, dataKey) {
       loggedInUser,
       store,
     )
+
+    // Cancelled leads are hidden by default on the Customer Table. They are
+    // returned only when the Cancelled tab explicitly asks for them.
+    if (eventType === LITERALS.EVENT_ORDER_CREATED) {
+      aggregationPipeline.push({
+        $match:
+          requestedStatus === 'Cancelled'
+            ? { 'lead.status': 'Cancelled' }
+            : { 'lead.status': { $ne: 'Cancelled' } },
+      })
+    }
 
     // Apply search filter
     if (search) {
@@ -1020,6 +1261,8 @@ const QuoteCreated = (req, res) =>
 export default {
   findAll,
   findAllSelled,
+  findAllSelledDownload,
+  sendLeadReportEmail,
   findLeadById,
   calculatePriceAdmin,
   orderCreated,

@@ -1,4 +1,5 @@
 import express from 'express'
+import multer from 'multer'
 import leadsController from '../controller/leadsController.js'
 import verifyToken from '../middlewares/authJwt.js'
 import companyScopingMiddleware from '../middlewares/companyScopingMiddleware.js'
@@ -9,6 +10,10 @@ import {
 } from '../middlewares/piiEncryptionMiddleware.js'
 
 const leadsRoute = express.Router()
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 },
+})
 
 leadsRoute
   .get(
@@ -26,6 +31,21 @@ leadsRoute
     applyFieldLevelAccess, // Register masking middleware first
     decryptResponsePII, // Register decryption middleware second (executes first)
     leadsController.findAllSelled,
+  )
+  .get(
+    '/findAllSelled/download',
+    verifyToken,
+    companyScopingMiddleware,
+    applyFieldLevelAccess,
+    decryptResponsePII,
+    leadsController.findAllSelledDownload,
+  )
+  .post(
+    '/findAllSelled/download/email',
+    verifyToken,
+    companyScopingMiddleware,
+    upload.single('file'),
+    leadsController.sendLeadReportEmail,
   )
   .get(
     '/findLeadById',

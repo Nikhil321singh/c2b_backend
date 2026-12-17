@@ -147,6 +147,8 @@ const saled = async (req, res) => {
         phoneNumber: 1,
         aadharNumber: 1,
         uniqueCode: 1,
+        status: 1,
+        reason: 1,
         storage: 1,
         ram: 1,
         price: PRICE_CALC,
@@ -177,9 +179,17 @@ const saled = async (req, res) => {
       PII_FIELDS_TO_ENCRYPT,
     )
 
+    // Cancelled leads stay visible on the Order Completed list, but they must
+    // not be counted as completed/sold orders in dashboard counts.
+    const cancelledCount = decryptedLeads.filter(
+      (lead) => lead.status === 'Cancelled',
+    ).length
+
     return res.status(200).json({
       success: true,
-      count: decryptedLeads.length,
+      count: decryptedLeads.length - cancelledCount,
+      totalCount: decryptedLeads.length,
+      cancelledCount,
       Leads: decryptedLeads,
     })
   } catch (error) {
@@ -221,7 +231,13 @@ async function topSelling(req, res) {
     const USERid = new mongoose.Types.ObjectId(req.userId)
     const deviceType = req.query.deviceType || 'CTG1'
     const result = await leads.aggregate([
-      { $match: { is_selled: true, userId: USERid } },
+      {
+        $match: {
+          is_selled: true,
+          status: { $ne: 'Cancelled' },
+          userId: USERid,
+        },
+      },
       {
         $lookup: {
           from: 'models',
@@ -349,7 +365,7 @@ async function searchPhone(req, res) {
 async function adminSelingget(req, res) {
   try {
     const result = await leads.aggregate([
-      { $match: { is_selled: true } },
+      { $match: { is_selled: true, status: { $ne: 'Cancelled' } } },
       { $group: { _id: '$modelId', count: { $sum: 1 } } },
       { $sort: { count: -1 } },
     ])

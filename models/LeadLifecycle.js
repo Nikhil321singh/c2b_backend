@@ -21,6 +21,24 @@ const LeadLifecycle = new Schema(
       type: String,
       required: true,
     },
+    statusHistory: [
+      {
+        status: {
+          type: String,
+        },
+        reason: {
+          type: String,
+        },
+        changedBy: {
+          type: Schema.Types.ObjectId,
+          ref: "users",
+        },
+        changedAt: {
+          type: Date,
+          default: Date.now,
+        },
+      },
+    ],
   },
   { timestamps: true }
 );

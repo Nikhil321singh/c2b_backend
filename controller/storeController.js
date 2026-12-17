@@ -926,7 +926,7 @@ const buildAdminReportQueries = (search, fromDate, toDate) => {
   const finalMatchQuery = search
     ? { 'data.storeName': { $regex: search, $options: 'i' } }
     : {}
-  const initialMatchQuery = { is_selled: true }
+  const initialMatchQuery = { is_selled: true, status: { $ne: 'Cancelled' } }
 
   if (fromDate && toDate) {
     const { startDate, endDate } = timeRangeCal.timeRangeCal(
@@ -991,6 +991,24 @@ const adminReport = async (req, res) => {
 
     const result = await leadModel.aggregate(pipeline)
     const total = calculateTotals(result)
+
+    // Cancelled leads are excluded from the completed counts above, but the
+    // admin dashboard also exposes how many were cancelled.
+    const cancelledQuery = { is_selled: true, status: 'Cancelled' }
+    if (companyId) {
+      cancelledQuery.companyId = new mongoose.Types.ObjectId(companyId)
+    } else if (!isSuperAdmin) {
+      if (isSubAdmin(user)) {
+        cancelledQuery.companyId = companyFilterValue(user)
+      } else if (isCompanyAdmin && user.companyId) {
+        cancelledQuery.companyId = user.companyId
+      } else if (user.assignedStores?.length) {
+        cancelledQuery.storeId = { $in: user.assignedStores }
+      } else if (user.storeId) {
+        cancelledQuery.storeId = user.storeId
+      }
+    }
+    total.totalCancelled = await leadModel.countDocuments(cancelledQuery)
 
     return res.status(200).json({ total, result })
   } catch (err) {

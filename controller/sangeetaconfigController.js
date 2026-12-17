@@ -299,7 +299,7 @@ const getAllLeadsComplete = async (req, res) => {
     const storeIds = await getSangeetaStoreIds()
 
     const pipeline = [
-      { $match: { [IS_SELLED_FIELD]: true } },
+      { $match: { [IS_SELLED_FIELD]: true, status: { $ne: 'Cancelled' } } },
       ...createUserSangeetaFilterPipeline(storeIds),
       ...documentModelCategoryPipeline,
       ...storeWithUnwindStages,
@@ -330,7 +330,7 @@ const getAllLeadsComplete = async (req, res) => {
     ]
 
     const totalCountPipeline = [
-      { $match: { [IS_SELLED_FIELD]: true } },
+      { $match: { [IS_SELLED_FIELD]: true, status: { $ne: 'Cancelled' } } },
       ...createUserSangeetaFilterPipeline(storeIds),
       { $count: 'total' },
     ]
@@ -396,7 +396,7 @@ const getPendingLeadsWithCount = async (page = 0, limit = 10) => {
       $match: {
         $and: [
           { [IS_SELLED_FIELD]: true },
-          { status: { $ne: STATUS_COMPLETED } },
+          { status: { $nin: [STATUS_COMPLETED, 'Cancelled'] } },
         ],
       },
     },

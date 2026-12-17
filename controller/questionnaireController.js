@@ -202,7 +202,7 @@ const calculatePrice = async (req, res) => {
       buildQueryParam(phoneNumber, modelId, storage, ram, req.userId),
     )
     safeLog.info({ gradeData })
-    const CONVERSION_FEE = Number(process.env.CONVERSION_FEE) || 10
+    const CONVERSION_FEE = Number(process.env.CONVERSION_FEE) || 12
 
     return res.status(200).json({
       data: {
