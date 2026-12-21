@@ -71,8 +71,10 @@ export const canDecideCeilingFor = (actor, store) => {
   return false
 }
 
+// Older user records have no status field; only a user switched off
+// (status: false) is left out.
 const approverQuery = (store) => ({
-  status: true,
+  status: { $ne: false },
   $or: [
     { role: ROLE.SUPER_ADMIN },
     { role: ROLE.SUB_ADMIN, assignedCompanies: store.companyId },
