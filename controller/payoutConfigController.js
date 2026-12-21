@@ -14,6 +14,12 @@ import {
   listRequests,
   raiseRequest,
 } from '../services/payoutLimit/requests.js'
+import {
+  cancelCeilingRequest,
+  getStoreCeilingStatus,
+  raiseCeilingRequest,
+  rejectCeilingRequest,
+} from '../services/payoutCeiling/requests.js'
 
 const handleError = (res, error, fallbackMessage) => {
   if (error instanceof PayoutConfigError || error instanceof PayoutLimitError) {
@@ -140,5 +146,17 @@ export default {
   ),
   cancelLimitRequest: handle('Unable to cancel the limit request', (req) =>
     cancelRequest({ actorId: req.userId, requestId: req.params.id }),
+  ),
+  storeCeilingStatus: handle('Unable to load the ceiling request', (req) =>
+    getStoreCeilingStatus({ actorId: req.userId, storeId: req.params.storeId }),
+  ),
+  raiseCeilingRequest: handle('Unable to raise the ceiling request', (req) =>
+    raiseCeilingRequest({ actorId: req.userId, body: req.body }),
+  ),
+  rejectCeilingRequest: handle('Unable to reject the ceiling request', (req) =>
+    rejectCeilingRequest({ actorId: req.userId, requestId: req.params.id, body: req.body }),
+  ),
+  cancelCeilingRequest: handle('Unable to cancel the ceiling request', (req) =>
+    cancelCeilingRequest({ actorId: req.userId, requestId: req.params.id }),
   ),
 }

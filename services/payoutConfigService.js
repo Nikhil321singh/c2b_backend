@@ -9,6 +9,7 @@ import storeModel from '../models/storeModel.js'
 import { ROLES } from '../middlewares/rbac.js'
 import { normalizePayoutSettings } from '../controller/storeController.js'
 import { canAccessCompany, isSubAdmin } from '../utils/companyAccess.js'
+import { resolveCeilingRequests } from './payoutCeiling/requests.js'
 
 // Only company owners/superadmins manage payout configuration.
 const CONFIG_ROLES = new Set([ROLES.SUPER_ADMIN, ROLES.SUB_ADMIN, ROLES.COMPANY_ADMIN])
@@ -186,6 +187,8 @@ export const updateStorePayoutConfig = async ({ actorId, storeId, settings }) =>
     )
   }
   await store.save()
+  // A ceiling high enough now approves the store's open ceiling requests.
+  await resolveCeilingRequests({ storeId: store._id, actorId })
   return {
     storeId: toId(store),
     storeName: store.storeName || '',

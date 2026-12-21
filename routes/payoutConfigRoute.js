@@ -23,5 +23,10 @@ payoutConfigRoute
   .post('/limit-requests', verifyToken, payoutConfigController.raiseLimitRequest)
   .post('/limit-requests/:id/decision', verifyToken, payoutConfigController.decideLimitRequest)
   .post('/limit-requests/:id/cancel', verifyToken, payoutConfigController.cancelLimitRequest)
+  // Requests to raise a store's payout ceiling (the cap on one payout).
+  .get('/stores/:storeId/ceiling-request', verifyToken, payoutConfigController.storeCeilingStatus)
+  .post('/ceiling-requests', verifyToken, payoutConfigController.raiseCeilingRequest)
+  .post('/ceiling-requests/:id/reject', verifyToken, payoutConfigController.rejectCeilingRequest)
+  .post('/ceiling-requests/:id/cancel', verifyToken, payoutConfigController.cancelCeilingRequest)
 
 export default payoutConfigRoute

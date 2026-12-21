@@ -16,6 +16,7 @@ import {
 import mongoose from 'mongoose'
 import { parseFile } from '../utils/fileParsingUtils.js'
 import { safeLog } from '../utils/piiMasking.js'
+import { resolveCeilingRequests } from '../services/payoutCeiling/requests.js'
 import {
   compareUpdate,
   lastChangeOf,
@@ -329,6 +330,11 @@ const update = async (req, res) => {
       companyIds: [existingStore.companyId, result.companyId],
       req,
     })
+
+    // A ceiling high enough now approves the store's open ceiling requests.
+    if (changedFields.has('payoutSettings')) {
+      await resolveCeilingRequests({ storeId: existingStore._id, actorId: req.userId })
+    }
 
     return res.status(200).json({ result, message: 'Store updated successfully' })
   } catch (err) {

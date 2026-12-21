@@ -168,7 +168,16 @@ export const validatePayoutEligibility = async ({
   amount,
   settings,
 }) => {
-  assertWithinPayoutCeiling(amount, settings.payoutCeiling)
+  try {
+    assertWithinPayoutCeiling(amount, settings.payoutCeiling)
+  } catch (error) {
+    // Lets the Sell Now screen raise a ceiling request for this store and lead.
+    if (error.payoutCeiling) {
+      error.payoutCeiling.storeId = String(lead.storeId?._id || lead.storeId || '')
+      error.payoutCeiling.leadId = String(lead._id)
+    }
+    throw error
+  }
 
   const customerIdentity = String(lead.phoneNumber || '').replace(/\D/g, '')
   const deviceIdentity = String(lead.documentId?.IMEI || '').trim()
