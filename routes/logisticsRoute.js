@@ -18,6 +18,8 @@ const ITEM_PATH = '/items/:leadId'
 
 logisticsRoute
   .get('/paid-leads', ...warehouseAccess, decryptResponsePII, logisticsController.paidLeads)
+  // Pie chart figures for the Warehouse page, under the same filters.
+  .get('/summary', ...warehouseAccess, logisticsController.summary)
   .get('/filters', ...warehouseAccess, logisticsController.filterOptions)
   .get(ITEM_PATH, ...warehouseAccess, logisticsController.getItem)
   .patch(ITEM_PATH, ...warehouseAccess, logisticsController.updateItem)
