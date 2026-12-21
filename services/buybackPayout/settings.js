@@ -59,9 +59,13 @@ const getStorePayoutSettings = async (storeId) => {
   }
 }
 
-const requiresApproval = (settings, amount) =>
-  settings.approvalEnabled &&
-  (settings.approvalThreshold <= 0 || amount >= settings.approvalThreshold)
+// Payout approval amount is turned off at client request: no new payout
+// needs approval at Sell Now. Payouts already waiting for approval still go
+// through Customer Payouts as before. To bring it back, restore the check:
+//   settings.approvalEnabled &&
+//   (settings.approvalThreshold <= 0 || amount >= settings.approvalThreshold)
+// eslint-disable-next-line no-unused-vars
+const requiresApproval = (settings, amount) => false
 
 export const getPayoutModeForStore = async (storeId) => {
   if (!storeId) {
