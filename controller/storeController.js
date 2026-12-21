@@ -379,9 +379,13 @@ const findById = async (req, res) => {
         .status(403)
         .json({ message: 'Cannot view a store from another company' })
     }
-    const storeData = await storeModel.findById({
-      _id: req.query._id || req.query.id,
-    })
+    // Plain object: the field-level access middleware masks plain objects
+    // only, and sent a Mongoose document back as its internals ($__, _doc).
+    const storeData = await storeModel
+      .findById({
+        _id: req.query._id || req.query.id,
+      })
+      .lean()
     return res.status(200).json({ result: storeData })
   } catch (err) {
     return res
