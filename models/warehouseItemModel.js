@@ -28,20 +28,6 @@ export const PACKAGE_DEFAULTS = Object.freeze({
   quantity: 1,
 })
 
-// Address a shipment was booked with (the booking form can edit the store
-// and warehouse addresses for one booking).
-const shipmentAddressSchema = new Schema(
-  {
-    name: { type: String, default: '' },
-    address1: { type: String, default: '' },
-    address2: { type: String, default: '' },
-    address3: { type: String, default: '' },
-    pincode: { type: String, default: '' },
-    mobile: { type: String, default: '' },
-  },
-  { _id: false },
-)
-
 const shipmentSchema = new Schema(
   {
     awbNo: { type: String, required: true },
@@ -60,11 +46,6 @@ const shipmentSchema = new Schema(
     pickupTokenNumber: { type: String, default: '' },
     // CreditReferenceNo sent to Bluedart for this booking.
     reference: { type: String, default: '' },
-    // Pickup and delivery addresses sent to Bluedart, and whether the booking
-    // form changed them from the saved store / warehouse address.
-    pickupAddress: { type: shipmentAddressSchema, default: null },
-    dropAddress: { type: shipmentAddressSchema, default: null },
-    addressEdited: { type: Boolean, default: false },
     pickupDate: { type: Date, default: null },
     edd: { type: Date, default: null },
     deliveryDate: { type: Date, default: null },

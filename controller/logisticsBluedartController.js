@@ -237,14 +237,9 @@ const pincodeServiceability = async (req, res) => {
     if (!/^[1-9]\d{5}$/.test(pincode)) {
       throw new WarehouseError('Enter a valid 6-digit pincode')
     }
-    // The booking form may deliver somewhere other than the warehouse.
-    const dropPincode = String(req.query.dropPincode || envValue('BLUEDART_WAREHOUSE_PIN'))
-    if (!/^[1-9]\d{5}$/.test(dropPincode)) {
-      throw new WarehouseError('Enter a valid 6-digit delivery pincode')
-    }
     const [pickupInfo, dropInfo] = await Promise.all([
       checkPincode(pincode),
-      checkPincode(dropPincode),
+      checkPincode(envValue('BLUEDART_WAREHOUSE_PIN')),
     ])
     return res.status(200).json({
       success: true,
@@ -258,28 +253,10 @@ const pincodeServiceability = async (req, res) => {
   }
 }
 
-// Address lines as Bluedart takes them; each line is printed on the label.
-const ADDRESS_LINE = 30
-const addressSchema = (label) =>
-  Joi.object({
-    name: Joi.string().trim().min(2).max(60).required(),
-    address1: Joi.string().trim().min(3).max(ADDRESS_LINE).required(),
-    address2: Joi.string().trim().max(ADDRESS_LINE).allow(''),
-    address3: Joi.string().trim().max(ADDRESS_LINE).allow(''),
-    pincode: Joi.string().trim().pattern(/^[1-9]\d{5}$/).required()
-      .messages({ 'string.pattern.base': `${label} pincode must be 6 digits` }),
-    mobile: Joi.string().trim().pattern(/^[6-9]\d{9}$/).required()
-      .messages({ 'string.pattern.base': `${label} contact must be a 10-digit mobile number` }),
-  }).label(label)
-
 const bookingSchema = Joi.object({
   serviceCode: Joi.string().trim().required(),
   pickupDate: Joi.date().required(),
   pickupPincode: Joi.string().trim().pattern(/^[1-9]\d{5}$/).allow(''),
-  // Addresses for this booking only, as edited on the booking form. Without
-  // them the store and warehouse addresses on record are used.
-  pickup: addressSchema('Pickup'),
-  drop: addressSchema('Delivery'),
   amount: Joi.number().greater(0).max(MAX_AMOUNT).custom(twoDecimals)
     .messages({ 'number.precision': 'Amount can have at most 2 decimals' }),
   quantity: Joi.number().integer().min(1).max(100),
@@ -353,22 +330,14 @@ const contextServiceability = (pickupPincode, dropPincode) =>
     dropPincode ? checkPincode(dropPincode).catch(() => null) : null,
   ])
 
-const storeMobile = (store) => String(store?.contactNumber || '').replace(/\D/g, '').slice(-10)
-
 // Pickup block of the booking form: the store plus what Bluedart says about
 // its pincode and area.
 const pickupDetails = (store, pincode, pickupInfo) => {
   const areaCode = pickupInfo?.areaCode || ''
   const areaEnabled = areaCode ? Boolean(customerCodeForArea(areaCode)) : null
-  const [address1, address2, address3] = splitAddress(store?.address)
   return {
     name: store?.storeName || '',
     address: store?.address || '',
-    // The address as it is sent to Bluedart; the booking form edits these.
-    address1,
-    address2,
-    address3,
-    mobile: storeMobile(store),
     pincode,
     contact: store?.contactNumber || '',
     email: store?.email || '',
@@ -476,15 +445,17 @@ const resolveBookingInputs = ({ item, store, values }) => {
   }
   validatePickupDate(values.pickupDate)
 
-  const { pickup, drop, addressEdited } = bookingAddresses(store, values)
+  const pincode = values.pickupPincode || pincodeFromAddress(store?.address)
+  const mobile = String(store?.contactNumber || '').replace(/\D/g, '').slice(-10)
+  const drop = warehouseAddress()
   const missing = []
-  if (!pickup.address1) {
+  if (!store?.address) {
     missing.push('store address')
   }
-  if (!pickup.pincode) {
+  if (!pincode) {
     missing.push('pickup pincode')
   }
-  if (pickup.mobile.length !== 10) {
+  if (mobile.length !== 10) {
     missing.push('store contact number')
   }
   if (!drop.address1 || !drop.pincode) {
@@ -493,38 +464,8 @@ const resolveBookingInputs = ({ item, store, values }) => {
   if (missing.length) {
     throw new WarehouseError(`Cannot book: missing ${missing.join(', ')}`)
   }
-  return { service, pincode: pickup.pincode, mobile: pickup.mobile, pickup, drop, addressEdited }
+  return { service, pincode, mobile, drop }
 }
-
-const ADDRESS_FIELDS = ['name', 'address1', 'address2', 'address3', 'pincode', 'mobile']
-const sameAddress = (a, b) => ADDRESS_FIELDS.every((k) => String(a[k] || '') === String(b[k] || ''))
-
-/**
- * Pickup and delivery for one booking: the store and the warehouse on record,
- * or the addresses edited on the booking form. Edits never change the store
- * or the warehouse configuration.
- */
-const bookingAddresses = (store, values) => {
-  const [address1, address2, address3] = splitAddress(store?.address)
-  const savedPickup = {
-    name: store?.storeName || '',
-    address1,
-    address2,
-    address3,
-    pincode: values.pickupPincode || pincodeFromAddress(store?.address),
-    mobile: storeMobile(store),
-  }
-  const warehouse = warehouseAddress()
-  const pickup = values.pickup ? { ...values.pickup } : savedPickup
-  // The edited delivery keeps the warehouse's email, GST and address type.
-  const drop = values.drop ? { ...warehouse, ...values.drop } : warehouse
-  const addressEdited =
-    Boolean(values.pickup && !sameAddress(values.pickup, savedPickup)) ||
-    Boolean(values.drop && !sameAddress(values.drop, warehouse))
-  return { pickup, drop, addressEdited }
-}
-
-const addressRecord = (a) => Object.fromEntries(ADDRESS_FIELDS.map((k) => [k, String(a[k] || '')]))
 
 // Serviceability before calling Bluedart: both ends must support the chosen
 // service. The origin area and customer code are fixed in buildBookingRequest.
@@ -592,18 +533,20 @@ const acquireBookingLock = async (item, lead) => {
 }
 
 const buildBookingRequest = ({
-  store, lead, locked, finalPrice, values, service, pickup, drop, reference,
-}) =>
-  buildWaybillRequest({
+  store, lead, locked, finalPrice, values, service, pincode, mobile, drop,
+  reference,
+}) => {
+  const [address1, address2, address3] = splitAddress(store.address)
+  return buildWaybillRequest({
     pickup: {
       originArea: envValue('BLUEDART_ORIGIN_AREA'),
       customerCode: envValue('BLUEDART_CUSTOMER_CODE'),
-      name: pickup.name,
-      address1: pickup.address1,
-      address2: pickup.address2,
-      address3: pickup.address3,
-      pincode: pickup.pincode,
-      mobile: pickup.mobile,
+      name: store.storeName,
+      address1,
+      address2,
+      address3,
+      pincode,
+      mobile,
       email: store.email || '',
       gstNumber: envValue('BLUEDART_SHIPPER_GST'),
       isToPayCustomer: true,
@@ -634,6 +577,7 @@ const buildBookingRequest = ({
       registerPickup: true,
     },
   })
+}
 
 // Release the lock after a failed waybill call and tell the user why.
 const recordBookingFailure = async ({ error, item, reference, actor, lead }) => {
@@ -690,11 +634,8 @@ const uploadLabelSafely = async (result) => {
   }
 }
 
-const bookingNotes = (service, recovered, pickupFailed, result, addressEdited) => {
+const bookingNotes = (service, recovered, pickupFailed, result) => {
   const notes = [`Bluedart ${service.label}`]
-  if (addressEdited) {
-    notes.push('pickup/delivery address edited for this booking')
-  }
   if (recovered) {
     notes.push('recovered from an earlier attempt; label not available')
   }
@@ -707,7 +648,6 @@ const bookingNotes = (service, recovered, pickupFailed, result, addressEdited) =
 // Store the new shipment, mark the item Booked and release the lock.
 const saveBookedShipment = async ({
   item, locked, reference, result, recovered, label, service, values, actor,
-  pickup, drop, addressEdited,
 }) => {
   const isReTransit = locked.logisticsStatus === LOGISTICS_STATUS.CANCELLED
   const pickupFailed = result.pickupRegistrationFailed &&
@@ -725,9 +665,6 @@ const saveBookedShipment = async ({
       moment(values.pickupDate).startOf('day').toDate(),
     pickupTokenNumber: result.tokenNumber || '',
     reference,
-    pickupAddress: addressRecord(pickup),
-    dropAddress: addressRecord(drop),
-    addressEdited,
     bookedBy: actor.id,
     bookedAt: new Date(),
   }
@@ -745,7 +682,7 @@ const saveBookedShipment = async ({
         history: historyEntry(actor, isReTransit ? 'RE_TRANSIT' : 'BOOKED', {
           field: 'awbNo',
           newValue: shipment.awbNo,
-          note: bookingNotes(service, recovered, pickupFailed, result, addressEdited),
+          note: bookingNotes(service, recovered, pickupFailed, result),
         }),
       },
     },
@@ -756,7 +693,7 @@ const saveBookedShipment = async ({
 
 const bookWithBluedart = async ({ leadId, values, actor }) => {
   const { item, lead, store, finalPrice } = await loadBookingContext(leadId)
-  const { service, pincode, pickup, drop, addressEdited } = resolveBookingInputs({ item, store, values })
+  const { service, pincode, mobile, drop } = resolveBookingInputs({ item, store, values })
   await assertServiceable({
     service,
     pincode,
@@ -770,13 +707,13 @@ const bookWithBluedart = async ({ leadId, values, actor }) => {
 
   const { reference, locked } = await acquireBookingLock(item, lead)
   const request = buildBookingRequest({
-    store, lead, locked, finalPrice, values, service, pickup, drop, reference,
+    store, lead, locked, finalPrice, values, service, pincode, mobile, drop,
+    reference,
   })
   const { result, recovered } = await requestWaybill({ request, item, reference, actor, lead })
   const label = await uploadLabelSafely(result)
   return saveBookedShipment({
     item, locked, reference, result, recovered, label, service, values, actor,
-    pickup, drop, addressEdited,
   })
 }
 
