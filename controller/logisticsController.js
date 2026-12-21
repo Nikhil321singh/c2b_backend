@@ -42,9 +42,8 @@ const idList = Joi.string()
   .pattern(/^[0-9a-fA-F]{24}(,[0-9a-fA-F]{24})*$/)
   .messages({ 'string.pattern.base': '{{#label}} must be comma-separated ids' })
 
-const listSchema = Joi.object({
-  page: Joi.number().integer().min(0).default(0),
-  limit: Joi.number().integer().min(1).max(100).default(20),
+// Page filters shared by the list and the chart summary.
+const filterFields = {
   search: Joi.string().trim().max(100).allow(''),
   companyIds: idList.allow(''),
   storeIds: idList.allow(''),
@@ -53,6 +52,52 @@ const listSchema = Joi.object({
   source: Joi.string().valid('MANUAL', 'PAYOUT').allow(''),
   fromDate: Joi.date(),
   toDate: Joi.date().min(Joi.ref('fromDate')),
+}
+
+// What the Warehouse chart can group by. Each key is also a table filter:
+// clicking a slice lists that slice's items.
+const GROUP_BY = ['status', 'company', 'storeLocation', 'courier']
+const MEASURES = ['items', 'amount', 'weight']
+
+// Slice keys arrive as a JSON list: store locations are free text and may
+// contain commas.
+const sliceKeyList = Joi.string()
+  .max(5000)
+  .custom((value, helpers) => {
+    let keys
+    try {
+      keys = JSON.parse(value)
+    } catch {
+      return helpers.error('any.invalid')
+    }
+    const valid =
+      Array.isArray(keys) &&
+      keys.length > 0 &&
+      keys.length <= 50 &&
+      keys.every((key) => typeof key === 'string' && key.length <= 200)
+    return valid ? keys : helpers.error('any.invalid')
+  })
+  .messages({ 'any.invalid': '{{#label}} must be a JSON list of up to 50 keys' })
+
+const listSchema = Joi.object({
+  page: Joi.number().integer().min(0).default(0),
+  limit: Joi.number().integer().min(1).max(100).default(20),
+  ...filterFields,
+  // Chart slice picked on the page: one more filter on top of the others.
+  // sliceOthers lists everything except the given keys (the "Others" slice).
+  sliceBy: Joi.string().valid(...GROUP_BY),
+  sliceKeys: sliceKeyList.when('sliceBy', {
+    is: Joi.exist(),
+    then: Joi.required(),
+    otherwise: Joi.forbidden(),
+  }),
+  sliceOthers: Joi.boolean().default(false),
+})
+
+const summarySchema = Joi.object({
+  ...filterFields,
+  groupBy: Joi.string().valid(...GROUP_BY).default('status'),
+  measure: Joi.string().valid(...MEASURES).default('items'),
 })
 
 const editSchema = Joi.object({
@@ -197,6 +242,35 @@ const findLeadIdsByImei = async (digits, lotMatch) => {
 
 const statusExpr = { $ifNull: ['$wh.logisticsStatus', LOGISTICS_STATUS.NOT_BOOKED] }
 
+// Key used for "no company" / "no store" slices.
+const NONE_KEY = 'none'
+
+// Store location is the store's region, compared without case or spaces so
+// "Delhi" and "delhi " fall in one slice.
+const trimmedRegion = { $trim: { input: { $toString: { $ifNull: ['$store.region', ''] } } } }
+const locationKey = { $toLower: trimmedRegion }
+
+// Courier of the active shipment ("Bluedart", or the name typed for a manual
+// booking), compared without case or spaces. Items not booked yet, or whose
+// shipment was cancelled, have none.
+const trimmedCourier = {
+  $trim: { input: { $toString: { $ifNull: ['$wh.shipment.courierName', ''] } } },
+}
+
+// Slice key of a row for each grouping; the same expression filters the table,
+// so a slice and its table rows always match.
+const GROUP_KEY = {
+  status: statusExpr,
+  company: { $ifNull: [{ $toString: '$companyRef' }, NONE_KEY] },
+  storeLocation: locationKey,
+  courier: { $toLower: trimmedCourier },
+}
+
+const sliceCondition = (query) => {
+  const inSlice = { $in: [GROUP_KEY[query.sliceBy], query.sliceKeys] }
+  return { $expr: query.sliceOthers ? { $not: [inSlice] } : inSlice }
+}
+
 // Text search over codes, AWB, model, store and company, plus IMEI matches.
 const searchCondition = (search, imeiLeadIds) => {
   const pattern = { $regex: escapeRegex(search), $options: 'i' }
@@ -229,26 +303,33 @@ const filterConditions = (query, companyIds, storeIds, imeiLeadIds) => {
   if (query.status) {
     and.push({ $expr: { $eq: [statusExpr, query.status] } })
   }
+  if (query.sliceBy) {
+    and.push(sliceCondition(query))
+  }
   return and
 }
 
 /**
- * One aggregation: filter paid lots, split them into leads, join only what the
- * filters need for every row, then sort and paginate. Display-only joins run
- * for the rows on the requested page.
+ * Paid lots split into leads, with what the filters read joined for every row
+ * and the filters applied. `always` names joins the caller needs on every row
+ * anyway (the chart summary); the others come back in pageJoins.
  */
-const buildListPipeline = (query, lotMatch, imeiLeadIds) => {
+const buildFilteredRows = (query, lotMatch, imeiLeadIds, always = {}) => {
   const companyIds = toObjectIds(query.companyIds)
   const storeIds = toObjectIds(query.storeIds)
 
   // Join for every row only what the active filters read; the rest is joined
   // for the rows on the requested page.
   const search = Boolean(query.search)
+  const slice = query.sliceBy
   const needs = {
-    store: search || companyIds.length > 0 || storeIds.length > 0,
-    company: search || companyIds.length > 0,
+    store:
+      always.store || search || companyIds.length > 0 || storeIds.length > 0 ||
+      slice === 'company' || slice === 'storeLocation',
+    company: always.company || search || companyIds.length > 0 || slice === 'company',
     model: search,
-    warehouse: search || Boolean(query.status),
+    warehouse:
+      always.warehouse || search || Boolean(query.status) || slice === 'status' || slice === 'courier',
   }
 
   const pipeline = [
@@ -266,12 +347,20 @@ const buildListPipeline = (query, lotMatch, imeiLeadIds) => {
   ;(needs.model ? filterJoins : pageJoins).push(...MODEL_JOIN)
   ;(needs.warehouse ? filterJoins : pageJoins).push(...WAREHOUSE_JOIN)
 
-  if (filterJoins.length || query.status) {
-    pipeline.push(...filterJoins, {
-      $match: { $and: filterConditions(query, companyIds, storeIds, imeiLeadIds) },
-    })
+  const conditions = filterConditions(query, companyIds, storeIds, imeiLeadIds)
+  pipeline.push(...filterJoins)
+  if (conditions.length) {
+    pipeline.push({ $match: { $and: conditions } })
   }
+  return { pipeline, pageJoins }
+}
 
+/**
+ * One aggregation: the filtered rows, then sort and paginate. Display-only
+ * joins run for the rows on the requested page.
+ */
+const buildListPipeline = (query, lotMatch, imeiLeadIds) => {
+  const { pipeline, pageJoins } = buildFilteredRows(query, lotMatch, imeiLeadIds)
   pipeline.push(
     { $sort: { updatedAt: -1, 'lead.createdAt': -1 } },
     {
@@ -291,6 +380,10 @@ const buildListPipeline = (query, lotMatch, imeiLeadIds) => {
   )
   return pipeline
 }
+
+// Declared value: the warehouse's edited amount, else the final price.
+const AMOUNT_EXPR = { $ifNull: ['$wh.amount', FINAL_PRICE] }
+const WEIGHT_EXPR = { $ifNull: ['$wh.weight', PACKAGE_DEFAULTS.weight] }
 
 const LIST_PROJECTION = {
   _id: '$lead._id',
@@ -315,11 +408,10 @@ const LIST_PROJECTION = {
   finalPrice: FINAL_PRICE,
   basePrice: { $ifNull: ['$lead.price', 0] },
   bonusPrice: { $ifNull: ['$lead.bonusPrice', 0] },
-  // Declared value: the warehouse's edited amount, else the final price.
-  amount: { $ifNull: ['$wh.amount', FINAL_PRICE] },
+  amount: AMOUNT_EXPR,
   amountEdited: { $ne: [{ $ifNull: ['$wh.amount', null] }, null] },
   quantity: { $ifNull: ['$wh.quantity', PACKAGE_DEFAULTS.quantity] },
-  weight: { $ifNull: ['$wh.weight', PACKAGE_DEFAULTS.weight] },
+  weight: WEIGHT_EXPR,
   dimensions: {
     length: { $ifNull: ['$wh.dimensions.length', PACKAGE_DEFAULTS.length] },
     width: { $ifNull: ['$wh.dimensions.width', PACKAGE_DEFAULTS.width] },
@@ -358,6 +450,12 @@ const LIST_PROJECTION = {
   leadCreatedAt: '$lead.createdAt',
 }
 
+// A search of 4+ digits may be an IMEI: resolve it to lead ids first.
+const imeiMatches = (query, lotMatch) => {
+  const digits = query.search?.replace(/\s/g, '')
+  return digits && /^\d{4,}$/.test(digits) ? findLeadIdsByImei(digits, lotMatch) : null
+}
+
 /**
  * List every lead inside a payment-confirmed lot with its warehouse details,
  * newest lot first.
@@ -366,11 +464,7 @@ const paidLeads = async (req, res) => {
   try {
     const query = validate(listSchema, req.query)
     const lotMatch = buildLotMatch(query)
-    const digits = query.search?.replace(/\s/g, '')
-    const imeiLeadIds =
-      digits && /^\d{4,}$/.test(digits)
-        ? await findLeadIdsByImei(digits, lotMatch)
-        : null
+    const imeiLeadIds = await imeiMatches(query, lotMatch)
 
     const [result] = await devicesLot
       .aggregate(buildListPipeline(query, lotMatch, imeiLeadIds))
@@ -388,6 +482,167 @@ const paidLeads = async (req, res) => {
     })
   } catch (error) {
     return sendError(res, error, 'Unable to fetch paid leads')
+  }
+}
+
+/* ------------------------------ CHART SUMMARY ----------------------------- */
+
+// Company, location and courier charts show the 8 biggest slices; the rest
+// fold into one "Others" slice.
+const TOP_SLICES = 8
+export const OTHERS_KEY = '__others__'
+
+// Status slices always come in pipeline order, empty ones included.
+const STATUS_PIPELINE = Object.values(LOGISTICS_STATUS)
+
+const round2 = (value) => Math.round((Number(value) || 0) * 100) / 100
+
+/**
+ * Percentages to one decimal that add up to exactly 100 (largest remainder):
+ * plain rounding can show 99.9 or 100.1 in total.
+ */
+export const percentages = (values) => {
+  const total = values.reduce((sum, v) => sum + v, 0)
+  if (!(total > 0)) {
+    return values.map(() => 0)
+  }
+  const tenths = values.map((v) => (v / total) * 1000)
+  const floors = tenths.map(Math.floor)
+  let left = 1000 - floors.reduce((sum, v) => sum + v, 0)
+  tenths
+    .map((v, i) => ({ i, rest: v - floors[i] }))
+    .sort((a, b) => b.rest - a.rest)
+    .forEach(({ i }) => {
+      if (left > 0) {
+        floors[i] += 1
+        left -= 1
+      }
+    })
+  return floors.map((v) => v / 10)
+}
+
+const sliceLabel = (groupBy, group) => {
+  if (groupBy === 'status') {
+    return group._id
+  }
+  if (groupBy === 'company') {
+    return group.companyName || 'No company'
+  }
+  if (groupBy === 'courier') {
+    return group.courierName || 'No courier'
+  }
+  return String(group.region || '').trim() || 'Not set'
+}
+
+const toSlice = (groupBy, group) => ({
+  key: group._id,
+  label: sliceLabel(groupBy, group),
+  // Two companies can share a name: the company code tells them apart.
+  ...(groupBy === 'company' && group.companyCode ? { detail: group.companyCode } : {}),
+  count: group.count,
+  amount: round2(group.amount),
+  weight: round2(group.weight),
+})
+
+const MEASURE_FIELD = { items: 'count', amount: 'amount', weight: 'weight' }
+
+// Groupings with a known, fixed list: every entry in its fixed order (one
+// with no items shows as 0); anything outside the list goes last.
+const FIXED_ORDER = {
+  status: STATUS_PIPELINE,
+}
+
+const fixedSlices = (groupBy, groups) => {
+  const order = FIXED_ORDER[groupBy]
+  const byKey = new Map(groups.map((g) => [g._id, g]))
+  const known = order.map(
+    (key) => byKey.get(key) || { _id: key, count: 0, amount: 0, weight: 0 },
+  )
+  const unknown = groups.filter((g) => !order.includes(g._id))
+  return [...known, ...unknown].map((g) => toSlice(groupBy, g))
+}
+
+// Biggest first by the chosen measure; past 8, the rest fold into Others.
+const rankedSlices = (groupBy, groups, field) => {
+  const slices = groups
+    .map((g) => toSlice(groupBy, g))
+    .sort((a, b) => b[field] - a[field] || b.count - a.count || a.label.localeCompare(b.label))
+  if (slices.length <= TOP_SLICES) {
+    return { slices, topKeys: slices.map((s) => s.key) }
+  }
+  const top = slices.slice(0, TOP_SLICES)
+  const rest = slices.slice(TOP_SLICES)
+  const others = {
+    key: OTHERS_KEY,
+    label: 'Others',
+    others: true,
+    groupCount: rest.length,
+    count: rest.reduce((sum, s) => sum + s.count, 0),
+    amount: round2(rest.reduce((sum, s) => sum + s.amount, 0)),
+    weight: round2(rest.reduce((sum, s) => sum + s.weight, 0)),
+  }
+  return { slices: [...top, others], topKeys: top.map((s) => s.key) }
+}
+
+export const buildSummary = (groups, groupBy, measure) => {
+  const field = MEASURE_FIELD[measure]
+  const { slices, topKeys } = FIXED_ORDER[groupBy]
+    ? { slices: fixedSlices(groupBy, groups), topKeys: null }
+    : rankedSlices(groupBy, groups, field)
+  const shares = percentages(slices.map((s) => s[field]))
+  return {
+    groupBy,
+    measure,
+    totals: {
+      items: groups.reduce((sum, g) => sum + g.count, 0),
+      amount: round2(groups.reduce((sum, g) => sum + (Number(g.amount) || 0), 0)),
+      weight: round2(groups.reduce((sum, g) => sum + (Number(g.weight) || 0), 0)),
+    },
+    slices: slices.map((s, i) => ({ ...s, percentage: shares[i] })),
+    // Keys of the named slices: the Others slice lists everything else.
+    topKeys,
+  }
+}
+
+/**
+ * Pie chart figures for the Warehouse page: the same rows as the list under
+ * the same filters, grouped and totalled on the server so the browser never
+ * loads every row.
+ */
+const summary = async (req, res) => {
+  try {
+    const query = validate(summarySchema, req.query)
+    const lotMatch = buildLotMatch(query)
+    const imeiLeadIds = await imeiMatches(query, lotMatch)
+    const { pipeline } = buildFilteredRows(query, lotMatch, imeiLeadIds, {
+      store: true,
+      company: true,
+      warehouse: true,
+    })
+    pipeline.push(
+      {
+        $group: {
+          _id: GROUP_KEY[query.groupBy],
+          count: { $sum: 1 },
+          amount: { $sum: AMOUNT_EXPR },
+          weight: { $sum: WEIGHT_EXPR },
+          companyName: { $first: '$company.name' },
+          companyCode: { $first: '$company.companyCode' },
+          // Locations group without case; the smallest spelling ("Gurgaon"
+          // before "gurgaon") is the one shown.
+          region: { $min: trimmedRegion },
+          // Couriers group without case; "Bluedart" shows before "bluedart".
+          courierName: { $min: trimmedCourier },
+        },
+      },
+    )
+    const groups = await devicesLot.aggregate(pipeline).allowDiskUse(true)
+    return res.status(200).json({
+      success: true,
+      data: buildSummary(groups, query.groupBy, query.measure),
+    })
+  } catch (error) {
+    return sendError(res, error, 'Unable to fetch warehouse summary')
   }
 }
 
@@ -743,6 +998,7 @@ const getItem = async (req, res) => {
 
 export default {
   paidLeads,
+  summary,
   filterOptions,
   getItem,
   updateItem,
