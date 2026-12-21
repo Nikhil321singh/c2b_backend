@@ -214,15 +214,21 @@ export const resolveStorePayoutCeiling = (configuredCeiling) => {
     : FALLBACK_STORE_PAYOUT_CEILING
 }
 
-// The block message deliberately omits the ceiling value: the sales person is
-// not meant to learn the store's authorised limit. Pure.
+// Code the Sell Now screen reads to offer "Request higher ceiling".
+export const PAYOUT_CEILING_EXCEEDED = 'PAYOUT_CEILING_EXCEEDED'
+
+// The block message and details deliberately omit the ceiling value: the
+// sales person is not meant to learn the store's authorised limit. Pure.
 export const assertWithinPayoutCeiling = (amount, payoutCeiling) => {
   const ceiling = Number(payoutCeiling || 0)
   if (ceiling > 0 && Number(amount) > ceiling) {
-    throw new PayoutBusinessError(
-      'This payout exceeds the authorised ceiling for this store. Contact your Company Admin or Super Admin to raise the limit.',
+    const error = new PayoutBusinessError(
+      'This payout exceeds the authorised ceiling for this store. You can request a higher ceiling for the store.',
       409,
     )
+    error.errorCode = PAYOUT_CEILING_EXCEEDED
+    error.payoutCeiling = { neededAmount: Math.round(Number(amount) * 100) / 100 }
+    throw error
   }
 }
 

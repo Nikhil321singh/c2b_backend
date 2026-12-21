@@ -59,9 +59,13 @@ const getStorePayoutSettings = async (storeId) => {
   }
 }
 
-const requiresApproval = (settings, amount) =>
-  settings.approvalEnabled &&
-  (settings.approvalThreshold <= 0 || amount >= settings.approvalThreshold)
+// Payout approval amount is turned off at client request: no new payout
+// needs approval at Sell Now. Payouts already waiting for approval still go
+// through Customer Payouts as before. To bring it back, restore the check:
+//   settings.approvalEnabled &&
+//   (settings.approvalThreshold <= 0 || amount >= settings.approvalThreshold)
+// eslint-disable-next-line no-unused-vars
+const requiresApproval = (settings, amount) => false
 
 export const getPayoutModeForStore = async (storeId) => {
   if (!storeId) {
@@ -168,7 +172,16 @@ export const validatePayoutEligibility = async ({
   amount,
   settings,
 }) => {
-  assertWithinPayoutCeiling(amount, settings.payoutCeiling)
+  try {
+    assertWithinPayoutCeiling(amount, settings.payoutCeiling)
+  } catch (error) {
+    // Lets the Sell Now screen raise a ceiling request for this store and lead.
+    if (error.payoutCeiling) {
+      error.payoutCeiling.storeId = String(lead.storeId?._id || lead.storeId || '')
+      error.payoutCeiling.leadId = String(lead._id)
+    }
+    throw error
+  }
 
   const customerIdentity = String(lead.phoneNumber || '').replace(/\D/g, '')
   const deviceIdentity = String(lead.documentId?.IMEI || '').trim()

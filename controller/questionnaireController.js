@@ -808,10 +808,15 @@ const itemPurchased = async (req, res) => {
     return response
   } catch (error) {
     safeLog.error('Error in itemPurchased:', error)
-    // Store payout limit blocked the sale: also send the code and figures so
-    // the screen can offer "Request more limit".
+    // Store payout limit or ceiling blocked the sale: also send the code and
+    // figures so the screen can offer "Request more limit" / "Request higher
+    // ceiling".
     const limitDetails = error?.errorCode
-      ? { errorCode: error.errorCode, payoutLimit: error.payoutLimit }
+      ? {
+          errorCode: error.errorCode,
+          payoutLimit: error.payoutLimit,
+          payoutCeiling: error.payoutCeiling,
+        }
       : {}
     return res
       .status(getErrorStatusCode(error))
